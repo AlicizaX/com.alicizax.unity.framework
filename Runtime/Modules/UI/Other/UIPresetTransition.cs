@@ -263,7 +263,7 @@ namespace AlicizaX.UI.Runtime
             state.Alpha = Mathf.LerpUnclamped(from.Alpha, to.Alpha, t);
         }
 
-        private static float Evaluate(UITransitionEase ease, float t)
+        internal static float Evaluate(UITransitionEase ease, float t)
         {
             switch (ease)
             {

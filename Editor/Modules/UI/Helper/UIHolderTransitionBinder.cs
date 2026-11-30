@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using AlicizaX.UI.Runtime;
 using UnityEditor;
 using UnityEngine;
@@ -12,7 +14,14 @@ namespace AlicizaX.UI.Editor
     [InitializeOnLoad]
     internal static class UIHolderTransitionBinder
     {
+        private sealed class BindingState
+        {
+            internal bool? FollowsHolder;
+        }
+
         private const string TransitionPropertyName = "_defaultTransition";
+        private static readonly List<Component> Components = new();
+        private static readonly ConditionalWeakTable<UISequenceTransition, BindingState> BindingStates = new();
 
         static UIHolderTransitionBinder() => ObjectChangeEvents.changesPublished += OnChangesPublished;
 
@@ -35,6 +44,14 @@ namespace AlicizaX.UI.Editor
             {
                 switch (stream.GetEventType(i))
                 {
+                    case ObjectChangeKind.ChangeGameObjectOrComponentProperties:
+                        stream.GetChangeGameObjectOrComponentPropertiesEvent(i, out ChangeGameObjectOrComponentPropertiesEventArgs properties);
+#if UNITY_6000_5_OR_NEWER
+                        RefreshSequence(EditorUtility.EntityIdToObject(properties.entityId));
+#else
+                        RefreshSequence(EditorUtility.InstanceIDToObject(properties.instanceId));
+#endif
+                        break;
                     case ObjectChangeKind.ChangeGameObjectStructure:
                         stream.GetChangeGameObjectStructureEvent(i, out ChangeGameObjectStructureEventArgs structure);
 #if UNITY_6000_5_OR_NEWER
@@ -108,14 +125,32 @@ namespace AlicizaX.UI.Editor
         private static void RefreshOwner(GameObject node)
         {
             if (node == null) return;
-            Refresh(node.GetComponentInParent<UIHolderObjectBase>(true));
+            UIHolderObjectBase holder = node.GetComponentInParent<UIHolderObjectBase>(true);
+            Refresh(holder);
+            if (holder == null || holder.gameObject != node) return;
             Transform parent = node.transform.parent;
             if (parent != null) Refresh(parent.GetComponentInParent<UIHolderObjectBase>(true));
         }
 
+        private static void RefreshSequence(Object changed)
+        {
+            if (changed is not UISequenceTransition sequence) return;
+            BindingState state = BindingStates.GetValue(sequence, static _ => new BindingState());
+            bool followsHolder = sequence.FollowsHolder;
+            if (state.FollowsHolder == followsHolder) return;
+            state.FollowsHolder = followsHolder;
+            Refresh(sequence.GetComponentInParent<UIHolderObjectBase>(true));
+        }
+
         private static Component FindTransition(Transform node)
         {
-            if (node.TryGetComponent(out IUITransition transition)) return (Component)transition;
+            node.GetComponents(Components);
+            for (int i = 0; i < Components.Count; i++)
+            {
+                Component component = Components[i];
+                if (component is IUITransition && (component is not UISequenceTransition sequence || sequence.FollowsHolder))
+                    return component;
+            }
             for (int i = 0; i < node.childCount; i++)
             {
                 Transform child = node.GetChild(i);

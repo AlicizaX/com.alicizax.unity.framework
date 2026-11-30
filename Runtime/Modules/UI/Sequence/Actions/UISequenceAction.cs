@@ -1,0 +1,101 @@
+using System;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.Scripting;
+
+namespace AlicizaX.UI.Runtime
+{
+    [AttributeUsage(AttributeTargets.Class, Inherited = false)]
+    public sealed class UISequenceActionMenuAttribute : Attribute
+    {
+        public UISequenceActionMenuAttribute(string path) => Path = path;
+
+        public string Path { get; }
+    }
+
+    [Serializable]
+    public abstract class UISequenceAction
+    {
+    }
+
+    public enum UISequenceValueFormat
+    {
+        Float,
+        Vector2,
+        Vector3,
+        Color,
+    }
+
+    public enum UIAnimationProperty
+    {
+        Custom,
+        AnchoredPosition,
+        SizeDelta,
+        LocalPosition,
+        LocalScale,
+        LocalRotation,
+        CanvasGroupAlpha,
+        GraphicColor,
+        GraphicAlpha,
+        ImageFillAmount,
+    }
+
+    internal enum UISequenceStartValue
+    {
+        Original,
+        Value,
+        Previous,
+    }
+
+    internal enum UISequenceEndValue
+    {
+        Original,
+        Value,
+    }
+
+    [Serializable]
+    public abstract class UISequencePropertyAction : UISequenceAction
+    {
+        [SerializeField] internal UISequenceStartValue fromMode;
+        [SerializeField] internal UISequenceEndValue toMode;
+        [SerializeField] internal Vector4 fromValue;
+        [SerializeField] internal Vector4 toValue;
+
+        public abstract Type TargetType { get; }
+        public abstract string PropertyKey { get; }
+        public abstract UISequenceValueFormat ValueFormat { get; }
+        public abstract string[] PreviewPropertyPaths { get; }
+
+        public virtual UIAnimationProperty AnimationProperty => UIAnimationProperty.Custom;
+
+        public virtual Vector4 DefaultValue => Vector4.zero;
+
+        internal bool CanBind(Component target) => MatchesTarget(target) && Supports(target);
+
+        internal bool MatchesTarget(Component target) => target != null && TargetType.IsInstanceOfType(target);
+
+        internal bool CanPlay(Component target) => target != null && Supports(target);
+
+        protected virtual bool Supports(Component target) => true;
+
+        public abstract Vector4 Read(Component target);
+        public abstract void Write(Component target, Vector4 value);
+
+        internal virtual bool WritesFullValue => true;
+
+        internal virtual Vector4 MergeWrittenValue(Vector4 value, Vector4 current) => value;
+
+        public virtual Vector4 ResolveOriginal(Vector4 original, Vector4 reference) => original;
+
+        public virtual Vector4 ResolveValue(Vector4 original, Vector4 reference, Vector4 value) => value;
+
+        public virtual Vector4 Interpolate(Vector4 from, Vector4 to, float t) => Vector4.LerpUnclamped(from, to, t);
+    }
+
+    [Serializable, Preserve, UISequenceActionMenu("Callback / Event")]
+    internal sealed class UISequenceCallbackAction : UISequenceAction
+    {
+        [SerializeField] internal UnityEvent callback = new();
+        [SerializeField] internal bool invokeOnSnap;
+    }
+}

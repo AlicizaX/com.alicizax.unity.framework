@@ -34,6 +34,7 @@ namespace AlicizaX.Editor.UIToolkit
         private readonly string[] _names;
         private readonly DropdownSurface _surface;
         private readonly SerializedProperty _property;
+        private readonly Action<Rect> _openPopup;
 
         public AlicizaEnumField(string[] names, int index) : base(null, new DropdownSurface())
         {
@@ -60,6 +61,12 @@ namespace AlicizaX.Editor.UIToolkit
                 schedule.Execute(SyncFromProperty).Every(200);
                 SyncFromProperty();
             }
+        }
+
+        internal AlicizaEnumField(string caption, Action<Rect> openPopup)
+            : this(new[] { caption }, 0)
+        {
+            _openPopup = openPopup;
         }
 
         private static int GetInitialIndex(SerializedProperty property)
@@ -157,6 +164,12 @@ namespace AlicizaX.Editor.UIToolkit
 
         private void ShowMenu()
         {
+            if (_openPopup != null)
+            {
+                _openPopup(worldBound);
+                return;
+            }
+
             if (_names.Length == 0)
             {
                 return;

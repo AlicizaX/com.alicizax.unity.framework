@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Reflection;
 using AlicizaX.Editor.UIToolkit;
 using AlicizaX.UI.Runtime;
 using UnityEditor;
@@ -27,6 +30,7 @@ namespace AlicizaX.UI.Editor
         private SerializedProperty _isOrthographicProperty;
         private SerializedProperty _nearClipPlaneProperty;
         private SerializedProperty _farClipPlaneProperty;
+        private SerializedProperty _animationAdapterProperty;
 
         private VisualElement _settingsBody;
         private VisualElement _runtimeControls;
@@ -55,6 +59,7 @@ namespace AlicizaX.UI.Editor
             _isOrthographicProperty = serializedObject.FindProperty("_isOrthographic");
             _nearClipPlaneProperty = serializedObject.FindProperty("_nearClipPlane");
             _farClipPlaneProperty = serializedObject.FindProperty("_farClipPlane");
+            _animationAdapterProperty = serializedObject.FindProperty("_animationAdapterType");
 
             for (int i = 0; i < _cacheInfos.Length; i++)
             {
@@ -146,8 +151,43 @@ namespace AlicizaX.UI.Editor
             // 裁剪面只作用于透视相机，正交时隐藏
             _nearClipPlaneRow = AlicizaEditorUI.AddPropertyRow(section.Body, "Near Clip Plane", _nearClipPlaneProperty);
             _farClipPlaneRow = AlicizaEditorUI.AddPropertyRow(section.Body, "Far Clip Plane", _farClipPlaneProperty);
+            AddAnimationAdapterRow(section.Body);
 
             RefreshSettingsState();
+        }
+
+        private void AddAnimationAdapterRow(VisualElement parent)
+        {
+            var options = new List<(string Name, string Type)> { ("Unity", string.Empty) };
+            foreach (Type type in TypeCache.GetTypesDerivedFrom<IUIAnimationAdapter>())
+            {
+                if (!UIComponent.IsAnimationAdapterType(type)) continue;
+                string name = type.GetCustomAttribute<DisplayNameAttribute>()?.DisplayName
+                    ?? ObjectNames.NicifyVariableName(type.Name);
+                options.Add((name, type.AssemblyQualifiedName));
+            }
+            options.Sort(1, options.Count - 1, Comparer<(string Name, string Type)>.Create(static (a, b) =>
+                StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name)));
+
+            string current = _animationAdapterProperty.stringValue;
+            int selected = options.FindIndex(option => option.Type == current);
+            if (selected < 0)
+            {
+                selected = options.Count;
+                string typeName = current.Split(',')[0];
+                options.Add(($"Unavailable · {typeName}", current));
+            }
+
+            var field = new AlicizaEnumField(options.ConvertAll(static option => option.Name).ToArray(), selected);
+            field.AddToClassList("alicia-control--grow");
+            field.RegisterValueChangedCallback(evt =>
+            {
+                _animationAdapterProperty.stringValue = options[evt.newValue].Type;
+                serializedObject.ApplyModifiedProperties();
+            });
+            field.TrackPropertyValue(_animationAdapterProperty,
+                property => field.SetValueWithoutNotify(options.FindIndex(option => option.Type == property.stringValue)));
+            AlicizaEditorUI.AddRow(parent, "UI Animation Adapter", field);
         }
 
         private void BuildUIRootWarning(VisualElement parent)
