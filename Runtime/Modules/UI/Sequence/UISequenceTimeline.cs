@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace AlicizaX.UI.Runtime
 {
@@ -257,12 +258,7 @@ namespace AlicizaX.UI.Runtime
                         Start = start,
                         End = end,
                         Ease = clip.ease,
-                        Property = action switch
-                        {
-                            UISequenceCanvasGroupAlphaAction => UIAnimationProperty.CanvasGroupAlpha,
-                            UISequenceScaleAction => UIAnimationProperty.LocalScale,
-                            _ => UIAnimationProperty.Custom,
-                        },
+                        Property = action.AnimationProperty,
                     };
                 }
 
@@ -358,7 +354,8 @@ namespace AlicizaX.UI.Runtime
             }
         }
 
-        private List<int> _activeTracks;
+        private int[] _active = Array.Empty<int>();
+        private int _activeCount;
         private Rest[] _rest = Array.Empty<Rest>();
         private Dictionary<ChannelKey, int> _restIndices;
         private int _restCount;
@@ -375,18 +372,11 @@ namespace AlicizaX.UI.Runtime
         private bool _initialPoseMatches;
 
         internal float Duration { get; private set; }
-        internal int Revision { get; private set; }
+        private int _revision;
+
+        internal int Revision => _revision;
         internal ArraySegment<Track> Tracks => new(_tracks, 0, _trackCount);
         internal List<Marker> Markers => _layout.Markers;
-        internal int AnimationClipCount => _segmentCount;
-        internal bool HasOneClipPerTrack => _segmentCount == _trackCount;
-
-        internal UIAnimationClip GetAnimationClip(int index)
-        {
-            ref readonly Segment segment = ref _segments[index];
-            return new UIAnimationClip(_tracks[segment.TrackIndex].Target, segment.Action, segment.From, segment.To,
-                segment.Start, segment.End - segment.Start, segment.Ease);
-        }
 
         internal int Prepare(IReadOnlyList<UISequenceClip> clips, bool opening = false, bool interrupted = false,
             List<Issue> issues = null)
@@ -398,13 +388,13 @@ namespace AlicizaX.UI.Runtime
 
         internal int Prepare(Layout layout, bool opening, bool interrupted, List<Issue> issues = null)
         {
-            int revision = ++Revision;
+            int revision = ++_revision;
             _layout = layout;
             int oldTrackCount = _trackCount;
             int oldSegmentCount = _segmentCount;
             _trackCount = 0;
             _segmentCount = 0;
-            _activeTracks?.Clear();
+            _activeCount = 0;
             _nextStart = 0;
             bool distinctTracks = layout.IsParallel;
             if (!distinctTracks) ResetChannelTracks(layout.ChannelCount);
@@ -412,33 +402,38 @@ namespace AlicizaX.UI.Runtime
             EnsureCapacity(ref _segments, layout.ClipCount);
             Duration = layout.MarkerDuration;
             _sampleTime = -1f;
-            _initialPoseMatches = layout.IsParallel;
+            _initialPoseMatches = distinctTracks;
             int matchedRest = 0;
+            LayoutClip[] clips = layout.Clips;
 
             for (int i = 0; i < layout.ClipCount; i++)
             {
-                ref readonly LayoutClip entry = ref layout.Clips[i];
+                ref readonly LayoutClip entry = ref clips[i];
                 UISequencePropertyAction action = entry.Action;
-                bool direct = entry.Property != UIAnimationProperty.Custom;
-                if (direct ? entry.Target == null : !action.CanPlay(entry.Target))
+                if (!action.CanPlay(entry.Target))
                 {
                     issues?.Add(new Issue(entry.Index, "Choose an action that applies to the target component."));
                     continue;
                 }
 
+                bool direct = entry.Property != UIAnimationProperty.Custom;
                 int trackIndex = distinctTracks ? -1 : _trackByChannel[entry.Channel];
                 bool hasTrack = trackIndex >= 0;
-                if (!hasTrack) trackIndex = _trackCount++;
-                ref Track track = ref _tracks[trackIndex];
                 if (hasTrack)
                 {
-                    if (entry.MayOverlap && entry.Start < _segments[track.Last].End - OverlapTolerance)
+                    if (entry.MayOverlap && entry.Start < _segments[_tracks[trackIndex].Last].End - OverlapTolerance)
                     {
                         issues?.Add(new Issue(entry.Index, "This clip overlaps another clip on the same property."));
                         continue;
                     }
                 }
                 else
+                {
+                    trackIndex = _trackCount++;
+                }
+
+                ref Track track = ref _tracks[trackIndex];
+                if (!hasTrack)
                 {
                     Vector4 current = action.Read(entry.Target);
                     Vector4 original = current;
@@ -448,7 +443,7 @@ namespace AlicizaX.UI.Runtime
                         original = RestoreOriginal(in _rest[restIndex], current, interrupted);
                         matchedRest++;
                     }
-                    track = NewTrack(entry.Key, entry.Target, action, original, current, restIndex);
+                    InitTrack(ref track, entry.Key, entry.Target, action, original, current, restIndex);
                     if (!distinctTracks) _trackByChannel[entry.Channel] = trackIndex;
                 }
 
@@ -473,21 +468,19 @@ namespace AlicizaX.UI.Runtime
                     : direct ? track.Original : action.ResolveOriginal(track.Original, from);
                 _initialPoseMatches = _initialPoseMatches && direct && track.Initial.Equals(from);
                 ref Segment segment = ref _segments[_segmentCount];
-                segment = new Segment
-                {
-                    Action = action,
-                    TrackIndex = trackIndex,
-                    From = from,
-                    To = to,
-                    Delta = distinctTracks && direct ? to - from : default,
-                    Start = entry.Start,
-                    End = entry.End,
-                    Ease = entry.Ease,
-                    Property = entry.Property,
-                    Next = -1,
-                };
-                Append(ref track, ref segment);
-                Duration = Mathf.Max(Duration, entry.End);
+                segment.Action = action;
+                segment.TrackIndex = trackIndex;
+                segment.From = from;
+                segment.To = to;
+                segment.Delta = direct ? to - from : default;
+                segment.Start = entry.Start;
+                segment.End = entry.End;
+                segment.Ease = entry.Ease;
+                segment.Property = entry.Property;
+                segment.Next = -1;
+                segment.HasEarlierFullValue = false;
+                Append(ref track, ref segment, direct || action.WritesFullValue);
+                if (entry.End > Duration) Duration = entry.End;
             }
 
             _authoredSegmentCount = _segmentCount;
@@ -513,9 +506,10 @@ namespace AlicizaX.UI.Runtime
         private int FindRest(ChannelKey key)
         {
             if (_restIndices != null) return _restIndices.TryGetValue(key, out int index) ? index : -1;
+            Rest[] rest = _rest;
             for (int i = 0; i < _restCount; i++)
             {
-                if (_rest[i].Key.Equals(key)) return i;
+                if (rest[i].Key.Equals(key)) return i;
             }
             return -1;
         }
@@ -525,7 +519,7 @@ namespace AlicizaX.UI.Runtime
             int index = _restCount++;
             if (index == _rest.Length)
             {
-                if (index == 0) _rest = new Rest[_trackCount];
+                if (index == 0) _rest = new Rest[Math.Max(1, _trackCount)];
                 else Array.Resize(ref _rest, index * 2);
             }
             _rest[index].Key = key;
@@ -556,29 +550,31 @@ namespace AlicizaX.UI.Runtime
         private static bool IsFinite(Vector4 value) =>
             float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z) && float.IsFinite(value.w);
 
-        private static Track NewTrack(ChannelKey key, Component target, UISequencePropertyAction action,
-            Vector4 original, Vector4 current, int restIndex) => new()
+        private static void InitTrack(ref Track track, ChannelKey key, Component target, UISequencePropertyAction action,
+            Vector4 original, Vector4 current, int restIndex)
         {
-            Key = key,
-            Target = target,
-            ChannelAction = action,
-            Original = original,
-            Initial = current,
-            First = -1,
-            Last = -1,
-            Cursor = -1,
-            RestIndex = restIndex,
-        };
+            track.Key = key;
+            track.Target = target;
+            track.ChannelAction = action;
+            track.AppliedAction = null;
+            track.Applied = default;
+            track.Original = original;
+            track.Initial = current;
+            track.First = -1;
+            track.Last = -1;
+            track.Cursor = -1;
+            track.RestIndex = restIndex;
+        }
 
-        private void Append(ref Track track, ref Segment segment)
+        private void Append(ref Track track, ref Segment segment, bool writesFullValue)
         {
-            segment.WritesFullValue = segment.Action.WritesFullValue;
+            segment.WritesFullValue = writesFullValue;
             int next = _segmentCount++;
             if (track.Last >= 0)
             {
                 segment.HasEarlierFullValue = track.ChannelAction.WritesFullValue;
                 _segments[track.Last].Next = next;
-                if (!segment.HasEarlierFullValue && segment.WritesFullValue) track.ChannelAction = segment.Action;
+                if (!segment.HasEarlierFullValue && writesFullValue) track.ChannelAction = segment.Action;
             }
             else
             {
@@ -601,7 +597,7 @@ namespace AlicizaX.UI.Runtime
                 EnsureCapacity(ref _tracks, _trackCount);
                 EnsureCapacity(ref _segments, _segmentCount + 1);
                 ref Track track = ref _tracks[index];
-                track = NewTrack(rest.Key, rest.Target, rest.Action, original, current, i);
+                InitTrack(ref track, rest.Key, rest.Target, rest.Action, original, current, i);
                 track.Applied = current;
                 track.AppliedAction = rest.Action;
                 ref Segment segment = ref _segments[_segmentCount];
@@ -614,7 +610,7 @@ namespace AlicizaX.UI.Runtime
                     End = interrupted ? Duration : 0f,
                     Next = -1,
                 };
-                Append(ref track, ref segment);
+                Append(ref track, ref segment, rest.Action.WritesFullValue);
             }
         }
 
@@ -649,57 +645,100 @@ namespace AlicizaX.UI.Runtime
             return true;
         }
 
+        /// <summary>并行时间线：每条轨道恰好一个片段（下标相同），共享同一进度。</summary>
         internal bool SampleParallel(float time, float progress, bool atStart, bool atEnd)
         {
             if (time == _sampleTime) return true;
-            int version = Revision;
+            int version = _revision;
             Track[] tracks = _tracks;
             Segment[] segments = _segments;
             int count = _trackCount;
             _sampleTime = time;
             for (int i = 0; i < count; i++)
             {
-                ref Track track = ref tracks[i];
                 ref readonly Segment segment = ref segments[i];
-                Component target = track.Target;
-                if (target == null) continue;
-                UISequencePropertyAction applied = track.AppliedAction;
-                if (segment.Property == UIAnimationProperty.CanvasGroupAlpha)
+                bool wrote;
+                if (segment.Property != UIAnimationProperty.Custom)
                 {
-                    float alpha = atEnd ? segment.To.x : atStart ? segment.From.x : segment.From.x + segment.Delta.x * progress;
-                    if (applied != null && track.Applied.x.Equals(alpha)) continue;
-                    track.Applied.x = alpha;
-                    track.AppliedAction ??= segment.Action;
-                    ((CanvasGroup)target).alpha = Mathf.Clamp01(alpha);
-                }
-                else if (segment.Property == UIAnimationProperty.LocalScale)
-                {
-                    Vector3 value = atEnd ? (Vector3)segment.To : atStart ? (Vector3)segment.From : new Vector3(
-                        segment.From.x + segment.Delta.x * progress,
-                        segment.From.y + segment.Delta.y * progress,
-                        segment.From.z + segment.Delta.z * progress);
-                    if (applied != null && track.Applied.x.Equals(value.x)
-                        && track.Applied.y.Equals(value.y) && track.Applied.z.Equals(value.z)) continue;
-                    track.Applied = value;
-                    track.AppliedAction ??= segment.Action;
-                    ((Transform)target).localScale = value;
+                    Vector4 value;
+                    if (atEnd)
+                    {
+                        value = segment.To;
+                    }
+                    else if (atStart)
+                    {
+                        value = segment.From;
+                    }
+                    else
+                    {
+                        value.x = segment.From.x + segment.Delta.x * progress;
+                        value.y = segment.From.y + segment.Delta.y * progress;
+                        value.z = segment.From.z + segment.Delta.z * progress;
+                        value.w = segment.From.w + segment.Delta.w * progress;
+                    }
+                    wrote = WriteDirect(ref tracks[i], segment.Property, segment.Action, in value);
                 }
                 else
                 {
-                    if (!WriteParallelAction(ref track, in segment, target, progress, atStart, atEnd)) continue;
+                    wrote = WriteParallelAction(ref tracks[i], in segment, progress, atStart, atEnd);
                 }
-                if (version != Revision) return false;
+                if (wrote && version != _revision) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 直写快路径，与对应动作的 Write 等价：值未变或目标已销毁时不写。
+        /// AppliedAction 只在变化时才写：增量 GC 下每次引用字段赋值都要走写屏障。
+        /// </summary>
+        private static bool WriteDirect(ref Track track, UIAnimationProperty property, UISequencePropertyAction action,
+            in Vector4 value)
+        {
+            UISequencePropertyAction applied = track.AppliedAction;
+            if (applied != null && track.Applied.x == value.x && track.Applied.y == value.y
+                && track.Applied.z == value.z && track.Applied.w == value.w) return false;
+            Component target = track.Target;
+            if (target == null) return false;
+            track.Applied = value;
+            if (!ReferenceEquals(applied, action)) track.AppliedAction = action;
+            switch (property)
+            {
+                case UIAnimationProperty.LocalScale:
+                    Unsafe.As<Transform>(target).localScale = new Vector3(value.x, value.y, value.z);
+                    break;
+                case UIAnimationProperty.CanvasGroupAlpha:
+                    Unsafe.As<CanvasGroup>(target).alpha = Mathf.Clamp01(value.x);
+                    break;
+                case UIAnimationProperty.AnchoredPosition:
+                    Unsafe.As<RectTransform>(target).anchoredPosition = new Vector2(value.x, value.y);
+                    break;
+                case UIAnimationProperty.SizeDelta:
+                    Unsafe.As<RectTransform>(target).sizeDelta = new Vector2(value.x, value.y);
+                    break;
+                case UIAnimationProperty.LocalPosition:
+                    Unsafe.As<Transform>(target).localPosition = new Vector3(value.x, value.y, value.z);
+                    break;
+                case UIAnimationProperty.GraphicColor:
+                    Unsafe.As<Graphic>(target).color = new Color(value.x, value.y, value.z, Mathf.Clamp01(value.w));
+                    break;
+                case UIAnimationProperty.ImageFillAmount:
+                    Unsafe.As<Image>(target).fillAmount = value.x;
+                    break;
+                default:
+                    action.Write(target, value);
+                    break;
             }
             return true;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static bool WriteParallelAction(ref Track track, in Segment segment, Component target, float progress,
-            bool atStart, bool atEnd)
+        private static bool WriteParallelAction(ref Track track, in Segment segment, float progress, bool atStart, bool atEnd)
         {
             UISequencePropertyAction action = segment.Action;
             Vector4 value = atEnd ? segment.To : atStart ? segment.From : action.Interpolate(segment.From, segment.To, progress);
             if (track.AppliedAction != null && track.Applied.Equals(value)) return false;
+            Component target = track.Target;
+            if (target == null) return false;
             track.Applied = value;
             track.AppliedAction ??= action;
             action.Write(target, value);
@@ -709,51 +748,62 @@ namespace AlicizaX.UI.Runtime
         internal bool Sample(float time)
         {
             if (time == _sampleTime) return true;
-            _activeTracks ??= new List<int>();
-            int revision = Revision;
+            int revision = _revision;
             bool rewind = time < _sampleTime;
             bool reset = _sampleTime < 0f || rewind;
             _sampleTime = time;
             if (reset)
             {
-                _activeTracks.Clear();
+                EnsureCapacity(ref _active, _trackCount);
+                _activeCount = 0;
                 _nextStart = 0;
                 while (_nextStart < _authoredSegmentCount && _segments[_nextStart].Start <= time) _nextStart++;
                 for (int i = 0; i < _trackCount; i++)
                 {
                     if (!SampleTrack(i, time, rewind, revision, out bool active)) return false;
-                    if (active) _activeTracks.Add(i);
+                    if (active) _active[_activeCount++] = i;
                 }
                 return true;
             }
 
             while (_nextStart < _authoredSegmentCount && _segments[_nextStart].Start <= time)
-            {
-                int trackIndex = _segments[_nextStart++].TrackIndex;
-                int position = _activeTracks.BinarySearch(trackIndex);
-                if (position < 0) _activeTracks.Insert(~position, trackIndex);
-            }
+                Activate(_segments[_nextStart++].TrackIndex);
 
+            int[] tracks = _active;
+            int count = _activeCount;
             int remaining = 0;
-            for (int i = 0; i < _activeTracks.Count; i++)
+            for (int i = 0; i < count; i++)
             {
-                int trackIndex = _activeTracks[i];
+                int trackIndex = tracks[i];
                 if (!SampleTrack(trackIndex, time, false, revision, out bool active)) return false;
                 if (!active) continue;
-                if (remaining != i) _activeTracks[remaining] = trackIndex;
+                if (remaining != i) tracks[remaining] = trackIndex;
                 remaining++;
             }
-            if (remaining < _activeTracks.Count) _activeTracks.RemoveRange(remaining, _activeTracks.Count - remaining);
+            _activeCount = remaining;
             return true;
+        }
+
+        /// <summary>按轨道下标有序插入活动表（表很短，线性挪位即可）。</summary>
+        private void Activate(int trackIndex)
+        {
+            int[] active = _active;
+            int position = _activeCount;
+            while (position > 0 && active[position - 1] > trackIndex) position--;
+            if (position > 0 && active[position - 1] == trackIndex) return;
+            for (int i = _activeCount; i > position; i--) active[i] = active[i - 1];
+            active[position] = trackIndex;
+            _activeCount++;
         }
 
         private int FindSegment(int cursor, float time)
         {
-            int next = _segments[cursor].Next;
-            while (next >= 0 && _segments[next].Start <= time)
+            Segment[] segments = _segments;
+            int next = segments[cursor].Next;
+            while (next >= 0 && segments[next].Start <= time)
             {
                 cursor = next;
-                next = _segments[cursor].Next;
+                next = segments[cursor].Next;
             }
             return cursor;
         }
@@ -767,9 +817,38 @@ namespace AlicizaX.UI.Runtime
         private bool SampleTrack(int index, float time, bool rewind, int revision, out bool active)
         {
             ref Track track = ref _tracks[index];
-            track.Cursor = FindSegment(rewind ? track.First : track.Cursor, time);
-            ref readonly Segment segment = ref _segments[track.Cursor];
+            int cursor = FindSegment(rewind ? track.First : track.Cursor, time);
+            track.Cursor = cursor;
+            ref readonly Segment segment = ref _segments[cursor];
             active = time >= segment.Start && time < segment.End;
+            if (segment.Property != UIAnimationProperty.Custom)
+            {
+                Vector4 value;
+                if (time >= segment.End)
+                {
+                    value = segment.To;
+                }
+                else if (time <= segment.Start)
+                {
+                    value = segment.From;
+                }
+                else
+                {
+                    float progress = UIPresetTransition.Evaluate(segment.Ease,
+                        (time - segment.Start) / (segment.End - segment.Start));
+                    value.x = segment.From.x + segment.Delta.x * progress;
+                    value.y = segment.From.y + segment.Delta.y * progress;
+                    value.z = segment.From.z + segment.Delta.z * progress;
+                    value.w = segment.From.w + segment.Delta.w * progress;
+                }
+                return !WriteDirect(ref track, segment.Property, segment.Action, in value) || revision == _revision;
+            }
+
+            return SampleCustom(ref track, in segment, time, revision);
+        }
+
+        private bool SampleCustom(ref Track track, in Segment segment, float time, int revision)
+        {
             Vector4 value = ValueAt(in segment, time);
             UISequencePropertyAction writer = segment.Action;
             Vector4 last = track.AppliedAction != null ? track.Applied : track.Initial;
@@ -793,42 +872,25 @@ namespace AlicizaX.UI.Runtime
                 track.Applied = value;
                 if (writesFullValue || track.AppliedAction == null) track.AppliedAction = writer;
                 writer.Write(track.Target, value);
-                return revision == Revision;
+                return revision == _revision;
             }
             return true;
         }
 
-        internal void Remember(bool opening, float adapterTime = 0f, bool captureCurrent = false)
+        internal void Remember(bool opening)
         {
-            bool useAdapter = adapterTime > 0f || captureCurrent;
             for (int i = 0; i < _trackCount; i++)
             {
                 ref Track track = ref _tracks[i];
                 if (track.AppliedAction == null) continue;
-                UISequencePropertyAction action = track.AppliedAction;
-                Vector4 last = track.Applied;
-                if (useAdapter) ReadAdapterValue(ref track, adapterTime, captureCurrent, ref action, ref last);
                 if (track.RestIndex < 0) track.RestIndex = AddRest(track.Key);
                 ref Rest rest = ref _rest[track.RestIndex];
                 rest.Target = track.Target;
-                rest.Action = action;
+                rest.Action = track.AppliedAction;
                 rest.Original = track.Original;
-                rest.Last = last;
+                rest.Last = track.Applied;
                 rest.RestoreOnOpen = !opening;
             }
-        }
-
-        private void ReadAdapterValue(ref Track track, float adapterTime, bool captureCurrent,
-            ref UISequencePropertyAction action, ref Vector4 value)
-        {
-            if (adapterTime > 0f)
-            {
-                ref readonly Segment segment = ref _segments[FindSegment(track.Cursor, adapterTime)];
-                if (segment.HasEarlierFullValue || segment.WritesFullValue) action = track.ChannelAction;
-                if (!captureCurrent) value = ValueAt(in segment, adapterTime);
-            }
-
-            if (captureCurrent && track.Target != null) value = action.Read(track.Target);
         }
     }
 }

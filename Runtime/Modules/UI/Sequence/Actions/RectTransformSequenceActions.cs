@@ -11,7 +11,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(RectTransform);
         public override string PropertyKey => "m_AnchoredPosition";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.AnchoredPosition;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.AnchoredPosition;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Vector2;
         public override string[] PreviewPropertyPaths => Paths;
 
@@ -29,7 +29,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(RectTransform);
         public override string PropertyKey => "m_SizeDelta";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.SizeDelta;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.SizeDelta;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Vector2;
         public override string[] PreviewPropertyPaths => Paths;
 

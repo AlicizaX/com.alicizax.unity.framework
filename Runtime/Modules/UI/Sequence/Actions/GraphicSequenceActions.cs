@@ -12,7 +12,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(CanvasGroup);
         public override string PropertyKey => "m_Alpha";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.CanvasGroupAlpha;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.CanvasGroupAlpha;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Float;
         public override string[] PreviewPropertyPaths => Paths;
 
@@ -45,7 +45,7 @@ namespace AlicizaX.UI.Runtime
     [Serializable, Preserve, UISequenceActionMenu("Graphic / Color")]
     internal sealed class UISequenceGraphicColorAction : UISequenceGraphicAction
     {
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.GraphicColor;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.GraphicColor;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Color;
         public override Vector4 DefaultValue => Vector4.one;
 
@@ -58,7 +58,6 @@ namespace AlicizaX.UI.Runtime
     {
         private static readonly string[] Paths = { "m_Color.a" };
 
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.GraphicAlpha;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Float;
         public override string[] PreviewPropertyPaths => Paths;
 
@@ -89,7 +88,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(Image);
         public override string PropertyKey => "m_FillAmount";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.ImageFillAmount;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.ImageFillAmount;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Float;
         public override string[] PreviewPropertyPaths => Paths;
 

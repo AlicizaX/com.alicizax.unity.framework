@@ -116,9 +116,9 @@ namespace AlicizaX.UI.Tests
         }
 
         [UnityTest]
-        public IEnumerator PrimeTweenAdapterSamplesSegmentsAtExactMarkerTimes()
+        public IEnumerator HolderPlaybackSamplesSegmentsAtExactMarkerTimes()
         {
-            using var fixture = new UIFixture(CreatePrimeTweenAdapter());
+            using var fixture = new UIFixture();
             UIProbeWindow window = fixture.Open();
             window.Holder.SetTransition(_animation);
             var scales = new List<float>();
@@ -142,9 +142,8 @@ namespace AlicizaX.UI.Tests
         }
 
         [UnityTest]
-        public IEnumerator PrimeTweenAutomaticPlaybackCanBeInterruptedDuringAnUpdate()
+        public IEnumerator StaggeredPlaybackCanBeInterruptedDuringAWrite()
         {
-            using var fixture = new UIFixture(CreatePrimeTweenAdapter());
             var image = _node.AddComponent<Image>();
             List<UISequenceClip> openClips = _animation.GetClips(true);
             openClips.Add(Recolor(0f, 0.2f, Color.red));
@@ -189,9 +188,8 @@ namespace AlicizaX.UI.Tests
         }
 
         [UnityTest]
-        public IEnumerator PrimeTweenAutomaticPlaybackCanUseUnscaledTime()
+        public IEnumerator PlaybackCanUseUnscaledTime()
         {
-            using var fixture = new UIFixture(CreatePrimeTweenAdapter());
             _animation.GetClips(true).Add(Scale(0.04f, Vector3.one * 1.2f));
             float previousScale = Time.timeScale;
             try
@@ -207,9 +205,8 @@ namespace AlicizaX.UI.Tests
         }
 
         [UnityTest]
-        public IEnumerator InterruptingOnePrimeTweenBatchMemberLeavesTheOthersPlaying()
+        public IEnumerator InterruptingOneSimultaneousPlaybackLeavesTheOthersPlaying()
         {
-            using var fixture = new UIFixture(CreatePrimeTweenAdapter());
             var sibling = new GameObject("Sequence sibling", typeof(UISequenceTransition));
             try
             {
@@ -238,13 +235,6 @@ namespace AlicizaX.UI.Tests
             {
                 Object.DestroyImmediate(sibling);
             }
-        }
-
-        private static IUIAnimationAdapter CreatePrimeTweenAdapter()
-        {
-            Type type = Utility.Assembly.GetType("AlicizaXTemplate.UI.PrimeTweenUIAnimationAdapter, AlicizaXTemplate.UI.PrimeTween");
-            if (type == null) Assert.Ignore("The project does not provide the PrimeTween adapter.");
-            return (IUIAnimationAdapter)Activator.CreateInstance(type);
         }
 
         private UISequenceClip Scale(float duration, Vector3 to) => new()

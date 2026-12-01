@@ -22,12 +22,9 @@ namespace AlicizaX.UI.Runtime
         private UIBase[] _updateBuffer = new UIBase[16];
         private bool _stopped;
 
-        internal IUIAnimationAdapter AnimationAdapter { get; }
-
         /// <summary>在 UI 根节点上建立层级与输入遮挡层；根节点下没有带 worldCamera 的 Canvas 时抛出异常。</summary>
-        internal UIService(Transform root, ITimerService timerService, IUIAnimationAdapter animationAdapter = null)
+        internal UIService(Transform root, ITimerService timerService)
         {
-            AnimationAdapter = animationAdapter;
             Canvas canvas = root.GetComponentInChildren<Canvas>(true);
             if (canvas == null) throw new InvalidOperationException("[UI] UI root must contain a Canvas.");
             if (canvas.worldCamera == null) throw new InvalidOperationException("[UI] UI Canvas must have a worldCamera.");

@@ -28,11 +28,11 @@ namespace AlicizaX.UI.Runtime
     }
 
     /// <summary>
-    /// 预设转场：每次播放是一次逐帧推进的异步循环，被下一次 Open 或 Close 打断时在下一帧退出。
+    /// 预设转场：由 <see cref="UITransitionRunner"/> 逐帧推进，被下一次 Open 或 Close 打断时上一次的任务在下一帧完成。
     /// 推进不依赖节点是否激活；打断从当前外观出发。
     /// </summary>
     [DisallowMultipleComponent]
-    public sealed class UIPresetTransition : MonoBehaviour, IUITransition
+    public sealed class UIPresetTransition : MonoBehaviour, IUITransition, IUITransitionPlayback
     {
         private struct VisualState
         {
@@ -75,6 +75,14 @@ namespace AlicizaX.UI.Runtime
         private int _version;
         private VisualState _openState;
         private VisualState _closedRest;
+        private VisualState _from;
+        private VisualState _to;
+        private double _started;
+        private float _duration;
+        private UITransitionEase _ease;
+        private VisualChannels _channels;
+        private Phase _end;
+        private bool _unscaled;
 
 #if UNITY_EDITOR
         private bool _editorPreviewActive;
@@ -119,25 +127,36 @@ namespace AlicizaX.UI.Runtime
                 _phase = end;
                 return UniTask.CompletedTask;
             }
-            CaptureCurrentState(out VisualState from);
+            CaptureCurrentState(out _from);
+            _to = to;
+            _end = end;
+            _ease = ease;
+            _duration = duration;
+            _channels = ResolveChannels(in _from, in _to);
+            _unscaled = useUnscaledTime;
+            _started = _unscaled ? Time.unscaledTimeAsDouble : Time.timeAsDouble;
             _phase = Phase.Playing;
-            return Run(version, from, to, end, ease, duration);
+            return UITransitionRunner.Enqueue(this, version);
         }
 
-        private async UniTask Run(int version, VisualState from, VisualState to, Phase end, UITransitionEase ease, float duration)
+        bool IUITransitionPlayback.Advance(int version, double scaledTime, double unscaledTime)
         {
-            VisualChannels channels = ResolveChannels(in from, in to);
-            float elapsed = 0f;
-            while (elapsed < duration)
+            if (version != _version || this == null) return false;
+            float elapsed = (float)((_unscaled ? unscaledTime : scaledTime) - _started);
+            if (elapsed <= 0f) return true;
+            if (elapsed < _duration)
             {
-                await UniTask.Yield(PlayerLoopTiming.Update);
-                if (version != _version || this == null) return;
-                elapsed += useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
-                Lerp(in from, in to, Evaluate(ease, Mathf.Clamp01(elapsed / duration)), out VisualState current);
-                ApplyChannels(channels, in current);
+                Lerp(in _from, in _to, Evaluate(_ease, elapsed / _duration), out VisualState current);
+                ApplyChannels(_channels, in current);
+                return true;
             }
-            ApplyChannels(channels, in to);
-            _phase = end;
+            ApplyChannels(_channels, in _to);
+            _phase = _end;
+            return false;
+        }
+
+        void IUITransitionPlayback.Complete(int version)
+        {
         }
 
         /// <summary>

@@ -26,17 +26,19 @@ namespace AlicizaX.UI.Runtime
         Color,
     }
 
-    public enum UIAnimationProperty
+    /// <summary>
+    /// 时间线直写快路径：动作必须写完整值（WritesFullValue）、线性插值，且 Write 只是一次对应属性赋值。
+    /// 其余动作一律 Custom，走虚调用路径。
+    /// </summary>
+    internal enum UIAnimationProperty : byte
     {
         Custom,
         AnchoredPosition,
         SizeDelta,
         LocalPosition,
         LocalScale,
-        LocalRotation,
         CanvasGroupAlpha,
         GraphicColor,
-        GraphicAlpha,
         ImageFillAmount,
     }
 
@@ -66,7 +68,7 @@ namespace AlicizaX.UI.Runtime
         public abstract UISequenceValueFormat ValueFormat { get; }
         public abstract string[] PreviewPropertyPaths { get; }
 
-        public virtual UIAnimationProperty AnimationProperty => UIAnimationProperty.Custom;
+        internal virtual UIAnimationProperty AnimationProperty => UIAnimationProperty.Custom;
 
         public virtual Vector4 DefaultValue => Vector4.zero;
 

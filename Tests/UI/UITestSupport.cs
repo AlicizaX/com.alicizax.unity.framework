@@ -250,7 +250,7 @@ namespace AlicizaX.UI.Tests
         internal readonly GameObject Root;
         internal readonly TimerService Timer;
 
-        internal UIFixture(IUIAnimationAdapter animationAdapter = null)
+        internal UIFixture()
         {
             Assert.That(AppServices.IsAvailable, Is.False, "UI tests require an isolated service registry.");
             MemoryPoolRegistry.InitializeMainThread();
@@ -276,7 +276,7 @@ namespace AlicizaX.UI.Tests
             canvas.worldCamera = camera.GetComponent<Camera>();
             canvas.worldCamera.cullingMask = 1 << UIComponent.UIShowLayer;
             canvas.worldCamera.orthographic = true;
-            Service = new UIService(Root.transform, Timer, animationAdapter);
+            Service = new UIService(Root.transform, Timer);
             AppServices.Register<IUIService>(Service);
         }
 

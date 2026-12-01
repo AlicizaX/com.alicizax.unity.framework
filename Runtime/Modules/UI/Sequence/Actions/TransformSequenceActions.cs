@@ -11,7 +11,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(Transform);
         public override string PropertyKey => "m_LocalPosition";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.LocalPosition;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.LocalPosition;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Vector3;
         public override string[] PreviewPropertyPaths => Paths;
 
@@ -31,7 +31,7 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(Transform);
         public override string PropertyKey => "m_LocalScale";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.LocalScale;
+        internal override UIAnimationProperty AnimationProperty => UIAnimationProperty.LocalScale;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Vector3;
         public override string[] PreviewPropertyPaths => Paths;
         public override Vector4 DefaultValue => new(1f, 1f, 1f, 0f);
@@ -54,7 +54,6 @@ namespace AlicizaX.UI.Runtime
 
         public override Type TargetType => typeof(Transform);
         public override string PropertyKey => "m_LocalRotation";
-        public override UIAnimationProperty AnimationProperty => UIAnimationProperty.LocalRotation;
         public override UISequenceValueFormat ValueFormat => UISequenceValueFormat.Vector3;
         public override string[] PreviewPropertyPaths => Paths;
 
