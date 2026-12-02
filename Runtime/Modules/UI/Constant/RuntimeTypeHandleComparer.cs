@@ -7,8 +7,8 @@ namespace AlicizaX.UI.Runtime
     {
         public static readonly RuntimeTypeHandleComparer Instance = new();
 
-        public bool Equals(RuntimeTypeHandle x, RuntimeTypeHandle y) => x.Value == y.Value;
+        public bool Equals(RuntimeTypeHandle x, RuntimeTypeHandle y) => x.Equals(y);
 
-        public int GetHashCode(RuntimeTypeHandle obj) => obj.Value.GetHashCode();
+        public int GetHashCode(RuntimeTypeHandle obj) => obj.GetHashCode();
     }
 }
