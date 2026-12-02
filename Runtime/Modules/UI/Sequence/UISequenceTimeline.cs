@@ -66,18 +66,18 @@ namespace AlicizaX.UI.Runtime
 
         internal readonly struct ChannelKey : IEquatable<ChannelKey>
         {
-            private readonly int _target;
+            private readonly ulong _target;
             private readonly string _property;
 
             internal ChannelKey(Component target, string property)
             {
-                _target = target.GetInstanceID();
+                _target = UnityObjectId.Get(target);
                 _property = property;
             }
 
             public bool Equals(ChannelKey other) => _target == other._target && _property == other._property;
             public override bool Equals(object obj) => obj is ChannelKey other && Equals(other);
-            public override int GetHashCode() => unchecked((_target * 397) ^ _property.GetHashCode());
+            public override int GetHashCode() => unchecked((_target.GetHashCode() * 397) ^ _property.GetHashCode());
         }
 
         internal struct Track
