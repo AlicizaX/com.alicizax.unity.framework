@@ -53,6 +53,7 @@ namespace AlicizaX.Audio.Runtime
         private GameObject _host;
         private AudioSource _source;
         private AudioLowPassFilter _lowPassFilter;
+        private AudioStreamFilter _streamFilter;
         private AudioClip _playingClip;
         private AudioClipCacheEntry _clipEntry;
         private AudioLoadRequest _loadRequest;
@@ -123,7 +124,11 @@ namespace AlicizaX.Audio.Runtime
             ApplySourceSettings(in request);
             _category.MarkOccupied(this);
 
-            if (request.Address == null)
+            if (request.Stream != null)
+            {
+                StartStream(request.Stream);
+            }
+            else if (request.Address == null)
             {
                 StartClip(request.Clip);
             }
@@ -217,6 +222,13 @@ namespace AlicizaX.Audio.Runtime
                 return;
             }
 
+            if (_streamFilter != null && _streamFilter.HasStream && !_source.isPlaying)
+            {
+                // 切换输出设备时 Unity 会停掉所有声源；流没有播完一说，按新的输出采样率接着播
+                _streamFilter.SetSampleRate(AudioSettings.outputSampleRate);
+                _source.Play();
+            }
+
             bool volumeChanged = false;
             if (_spatial && _category.Config.OcclusionEnabled && listener != null && now >= _nextOcclusionCheckTime)
             {
@@ -273,12 +285,41 @@ namespace AlicizaX.Audio.Runtime
             _source.dopplerLevel = config.DopplerLevel;
             _source.spread = config.Spread;
             _source.reverbZoneMix = config.ReverbZoneMix;
+            _streamFilter = null;
             if (config.OcclusionEnabled)
             {
-                _lowPassFilter = _host.AddComponent<AudioLowPassFilter>();
-                _lowPassFilter.cutoffFrequency = config.OcclusionLowPassCutoff;
-                _lowPassFilter.enabled = false;
+                CreateLowPassFilter();
             }
+        }
+
+        private void CreateLowPassFilter()
+        {
+            _lowPassFilter = _host.AddComponent<AudioLowPassFilter>();
+            _lowPassFilter.cutoffFrequency = _category.Config.OcclusionLowPassCutoff;
+            _lowPassFilter.enabled = _occluded;
+        }
+
+        private void StartStream(IAudioStream stream)
+        {
+            if (_streamFilter == null)
+            {
+                // Unity 按组件顺序串接滤波器，流滤波器要排在遮挡低通前面，低通才作用得到流上。
+                // 组件顺序就是添加顺序，所以先拆掉低通、加上流滤波器再重建低通；每个声源只会发生一次。
+                bool hadLowPass = _lowPassFilter != null;
+                if (hadLowPass)
+                {
+                    Object.DestroyImmediate(_lowPassFilter);
+                }
+
+                _streamFilter = _host.AddComponent<AudioStreamFilter>();
+                if (hadLowPass)
+                {
+                    CreateLowPassFilter();
+                }
+            }
+
+            _streamFilter.Attach(stream, AudioSettings.outputSampleRate);
+            StartClip(_service.StreamCarrier);
         }
 
         private void StartClip(AudioClip clip)
@@ -299,6 +340,12 @@ namespace AlicizaX.Audio.Runtime
 
         private void StopImmediate(bool notifyCategory)
         {
+            // 先断流再停声源：Detach 返回后音频线程不会再读这路流
+            if (_streamFilter != null)
+            {
+                _streamFilter.Detach();
+            }
+
             if (_source != null)
             {
                 _source.Stop();

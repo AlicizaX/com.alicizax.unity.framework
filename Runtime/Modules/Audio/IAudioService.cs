@@ -27,6 +27,8 @@ namespace AlicizaX.Audio.Runtime
         ulong PlayFollow(AudioType type, string path, Transform target, in Vector3 localOffset, bool loop, float volume, in AudioSpatialOptions spatial, in AudioPlayOptions options);
         ulong PlayFollow(AudioType type, AudioClip clip, Transform target, in Vector3 localOffset, bool loop = false, float volume = 1f);
         ulong PlayFollow(AudioType type, AudioClip clip, Transform target, in Vector3 localOffset, bool loop, float volume, in AudioSpatialOptions spatial, in AudioPlayOptions options);
+        /// <summary>在跟随目标上播放一路运行时 PCM 流，直到 Stop、被抢占或目标销毁/失活。</summary>
+        ulong PlayFollow(AudioType type, IAudioStream stream, Transform target, in Vector3 localOffset, float volume, in AudioSpatialOptions spatial, in AudioPlayOptions options);
         bool Stop(ulong handle, bool fadeout = false);
         bool Stop(ulong handle, float fadeOutSeconds);
         bool SetVolume(ulong handle, float volume, float fadeSeconds = 0f);

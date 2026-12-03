@@ -23,6 +23,7 @@ namespace AlicizaX.Audio.Runtime
         private readonly float _clipTtl;
         private readonly AudioCachePolicy _defaultCachePolicy;
         private IResourceService _resourceService;
+        private AudioClip _streamCarrier;
         private float _volume = 1f;
         private bool _enable = true;
         private bool _disposed;
@@ -32,6 +33,7 @@ namespace AlicizaX.Audio.Runtime
             ? _listener.transform
             : null;
         internal AudioHandleTable Handles => _handleTable;
+        internal AudioClip StreamCarrier => _streamCarrier != null ? _streamCarrier : _streamCarrier = CreateStreamCarrier();
         internal AudioClipCacheTable ClipTable => _clipTable;
         int IAudioDebugService.CategoryCount => _categories.Length;
         int IAudioDebugService.ClipCacheCount => _clipTable.Count;
@@ -119,6 +121,9 @@ namespace AlicizaX.Audio.Runtime
             {
                 RemoveClipEntry(_clipTable.AllHead);
             }
+
+            _streamCarrier.SafeDestroySelf();
+            _streamCarrier = null;
         }
 
         public ulong Play(AudioType type, string path, bool loop = false, float volume = 1f)
@@ -166,6 +171,9 @@ namespace AlicizaX.Audio.Runtime
         public ulong PlayFollow(AudioType type, AudioClip clip, Transform target, in Vector3 localOffset, bool loop, float volume, in AudioSpatialOptions spatial, in AudioPlayOptions options)
             => target == null ? 0UL : Play(new AudioPlayRequest(type, null, clip, target, localOffset, loop, true, volume, spatial, options));
 
+        public ulong PlayFollow(AudioType type, IAudioStream stream, Transform target, in Vector3 localOffset, float volume, in AudioSpatialOptions spatial, in AudioPlayOptions options)
+            => target == null ? 0UL : Play(new AudioPlayRequest(type, stream, target, localOffset, volume, spatial, options));
+
         private ulong Play(in AudioPlayRequest request)
         {
             int index = (int)request.Type;
@@ -174,7 +182,8 @@ namespace AlicizaX.Audio.Runtime
                 return 0UL;
             }
 
-            bool hasSource = request.Address == null ? request.Clip != null : request.Address.Length > 0;
+            bool hasSource = request.Stream != null
+                || (request.Address == null ? request.Clip != null : request.Address.Length > 0);
             return hasSource ? _categories[index].Play(in request) : 0UL;
         }
 
@@ -691,6 +700,22 @@ namespace AlicizaX.Audio.Runtime
         private static AudioCachePolicy ResolveCachePolicy(AudioCachePolicy policy, AudioCachePolicy fallback)
         {
             return policy is AudioCachePolicy.None or AudioCachePolicy.Ttl or AudioCachePolicy.Pin ? policy : fallback;
+        }
+
+        // 所有流共用的全 1 单声道循环片段，见 AudioStreamFilter
+        private static AudioClip CreateStreamCarrier()
+        {
+            const int length = 1024;
+            int frequency = AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : 48000;
+            AudioClip clip = AudioClip.Create("AudioStreamCarrier", length, 1, frequency, false);
+            float[] ones = new float[length];
+            for (int i = 0; i < ones.Length; i++)
+            {
+                ones[i] = 1f;
+            }
+
+            clip.SetData(ones, 0);
+            return clip;
         }
 
         private int AcquireClipSlot()
