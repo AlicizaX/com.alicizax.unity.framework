@@ -1,5 +1,7 @@
 using AlicizaX.Audio.Runtime;
 using AlicizaX.Resource.Tests;
+using System.Threading;
+using Cysharp.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 
@@ -24,10 +26,13 @@ namespace AlicizaX.MemoryPoolTests
             entry.Clip = clip;
             entry.Lease = f.Service.LoadLease<AudioClip>("clip");
             var requests = new AudioLoadRequest[pendingCount];
+            var completions = new UniTask<bool>[pendingCount];
             for (int i = 0; i < requests.Length; i++)
             {
                 requests[i] = MemoryPool.Acquire<AudioLoadRequest>();
-                requests[i].Completed = _ => Assert.Fail("Returning a request must not invoke its completion callback.");
+                var signal = new AudioSignal(CancellationToken.None);
+                completions[i] = signal.Task;
+                requests[i].Completion = signal;
                 entry.AddPending(requests[i]);
             }
             MemoryPool.Release(entry);
@@ -40,7 +45,14 @@ namespace AlicizaX.MemoryPoolTests
             {
                 Assert.That(request.Entry, Is.Null);
                 Assert.That(request.Next, Is.Null);
-                Assert.That(request.Completed, Is.Null);
+                Assert.That(request.Completion, Is.Null);
+            }
+
+            // 归还条目时挂着的 PreloadAsync 等待者必须以 false 结束，不能永远挂起
+            foreach (var completion in completions)
+            {
+                Assert.That(completion.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+                Assert.That(completion.GetAwaiter().GetResult(), Is.False);
             }
         }
 

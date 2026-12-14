@@ -195,7 +195,7 @@ namespace AlicizaX.UI.Tests
                     target = group,
                     action = new UISequenceCanvasGroupAlphaAction { fromMode = UISequenceStartValue.Value },
                 };
-                Assert.That(Invoke(type, preview, "Begin", new object[] { new[] { position, opacity } }), Is.True);
+                Assert.That(Invoke(type, preview, "Begin", new object[] { new[] { position, opacity }, false }), Is.True);
                 Invoke(type, preview, "Sample", new object[] { 0f });
                 Assert.That(rect.anchoredPosition.x, Is.EqualTo(43f));
                 Assert.That(group.alpha, Is.Zero);
@@ -265,6 +265,162 @@ namespace AlicizaX.UI.Tests
             Invoke(binder, null, "Refresh", new object[] { holder });
             Assert.That(holder.UITransition, Is.SameAs(sequence));
         }
+
+        [Test]
+        public void BuiltInEasesHitBothEndsExactlyAndAreContinuous()
+        {
+            foreach (UITransitionEase ease in Enum.GetValues(typeof(UITransitionEase)))
+            {
+                if (ease == UITransitionEase.Custom) continue;
+                string name = ease.ToString();
+                Assert.That(UITransitionEasing.Evaluate(ease, 0f), Is.EqualTo(0f), name);
+                Assert.That(UITransitionEasing.Evaluate(ease, 1f), Is.EqualTo(1f), name);
+                Assert.That(UITransitionEasing.Evaluate(ease, 1e-4f), Is.EqualTo(0f).Within(0.01f), name);
+                Assert.That(UITransitionEasing.Evaluate(ease, 1f - 1e-4f), Is.EqualTo(1f).Within(0.01f), name);
+                Assert.That(UITransitionEasing.Evaluate(ease, 0.5f - 1e-5f),
+                    Is.EqualTo(UITransitionEasing.Evaluate(ease, 0.5f + 1e-5f)).Within(0.001f), name);
+            }
+
+            Assert.That(UITransitionEasing.Evaluate(UITransitionEase.InOutQuad, 0.25f), Is.EqualTo(0.125f));
+            Assert.That(UITransitionEasing.Evaluate(UITransitionEase.InOutSine, 0.5f), Is.EqualTo(0.5f).Within(1e-6f));
+            Assert.That(UITransitionEasing.Evaluate(UITransitionEase.InBack, 0.3f), Is.LessThan(0f));
+            Assert.That(UITransitionEasing.Evaluate(UITransitionEase.OutElastic, 0.1f), Is.GreaterThan(1f));
+        }
+
+        [Test]
+        public void CustomCurveCanOvershootAndSettleBackOnTheStartValue()
+        {
+            var rect = (RectTransform)_node.transform;
+            rect.anchoredPosition = new Vector2(20f, 0f);
+            UISequenceClip punch = Move(0f, 1f, 0f, 100f);
+            punch.ease = UITransitionEase.Custom;
+            punch.curve = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(0.5f, 1f), new Keyframe(1f, 0f));
+            UISequenceClip follow = Move(1f, 1f, 0f, 50f, previous: true);
+            _timeline.Prepare(new[] { punch, follow });
+
+            _timeline.Sample(0.5f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(120f).Within(0.001f));
+            _timeline.Sample(0.75f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(20f + 100f * punch.curve.Evaluate(0.75f)).Within(0.001f));
+            _timeline.Sample(1f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(20f).Within(0.001f));
+            _timeline.Sample(1.5f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(45f).Within(0.001f));
+        }
+
+        [Test]
+        public void EmptyCustomCurveIsReportedAndPlaysLinearly()
+        {
+            var rect = (RectTransform)_node.transform;
+            UISequenceClip clip = Move(0f, 1f, 0f, 100f);
+            clip.ease = UITransitionEase.Custom;
+            clip.curve = new AnimationCurve();
+            var issues = new List<UISequenceTimeline.Issue>();
+            _timeline.Prepare(new[] { clip }, issues: issues);
+
+            Assert.That(issues.Count, Is.EqualTo(1));
+            _timeline.Sample(0.25f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(25f).Within(0.001f));
+        }
+
+        [Test]
+        public void RotationTurnsPastHalfACircle()
+        {
+            Transform transform = _node.transform;
+            transform.localRotation = Quaternion.Euler(0f, 0f, 30f);
+            _timeline.Prepare(new[] { Rotate(UISequenceStartValue.Value, -360f, UISequenceEndValue.Original, 0f) }, opening: true);
+
+            _timeline.Sample(0.25f);
+            AssertRotation(transform, 30f - 270f);
+            _timeline.Sample(0.5f);
+            AssertRotation(transform, 30f - 180f);
+            _timeline.Sample(1f);
+            AssertRotation(transform, 30f);
+        }
+
+        [Test]
+        public void RotationRecognizesItsOwnWriteAcrossEquivalentAngles()
+        {
+            Transform transform = _node.transform;
+            transform.localRotation = Quaternion.Euler(0f, 0f, 30f);
+            _timeline.Prepare(new[] { Rotate(UISequenceStartValue.Original, 0f, UISequenceEndValue.Value, -450f) });
+            _timeline.Sample(1f);
+            AssertRotation(transform, -420f);
+            _timeline.Remember(false);
+
+            _timeline.Prepare(new[] { Rotate(UISequenceStartValue.Value, 90f, UISequenceEndValue.Original, 0f) }, opening: true);
+            _timeline.Sample(0f);
+            AssertRotation(transform, 120f);
+            _timeline.Sample(1f);
+            AssertRotation(transform, 30f);
+        }
+
+        [Test]
+        public void ReversedTimelineReplaysTheOpenPathBackwards()
+        {
+            var rect = (RectTransform)_node.transform;
+            UISequenceClip first = Move(0f, 0.2f, 100f, 50f);
+            first.ease = UITransitionEase.OutQuad;
+            UISequenceClip second = Move(0.2f, 0.3f, 0f, 0f, previous: true);
+            second.ease = UITransitionEase.InCubic;
+            UISequenceClip[] clips = { second, first };
+            float[] times = { 0f, 0.05f, 0.2f, 0.33f, 0.5f };
+            var expected = new float[times.Length];
+            for (int i = 0; i < times.Length; i++)
+            {
+                rect.anchoredPosition = new Vector2(20f, 0f);
+                _timeline.Prepare(clips, opening: true);
+                _timeline.Sample(0.5f - times[i]);
+                expected[i] = rect.anchoredPosition.x;
+            }
+
+            var reversed = new UISequenceTimeline();
+            rect.anchoredPosition = new Vector2(20f, 0f);
+            reversed.Prepare(clips, reversed: true);
+            Assert.That(reversed.Duration, Is.EqualTo(0.5f));
+            for (int i = 0; i < times.Length; i++)
+            {
+                reversed.Sample(times[i]);
+                Assert.That(rect.anchoredPosition.x, Is.EqualTo(expected[i]).Within(0.001f), $"t={times[i]}");
+            }
+        }
+
+        [Test]
+        public void InterruptedReverseStartsFromTheCurrentValue()
+        {
+            var rect = (RectTransform)_node.transform;
+            rect.anchoredPosition = new Vector2(20f, 0f);
+            UISequenceClip[] clips = { Move(0f, 0.2f, 100f, 50f), Move(0.2f, 0.2f, 0f, 0f, previous: true) };
+            _timeline.Prepare(clips, opening: true);
+            _timeline.Sample(0.3f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(45f).Within(0.001f));
+            _timeline.Remember(true);
+
+            _timeline.Prepare(clips, interrupted: true, reversed: true);
+            _timeline.Sample(0f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(45f).Within(0.001f));
+            _timeline.Sample(0.1f);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(57.5f).Within(0.001f));
+            _timeline.Sample(_timeline.Duration);
+            Assert.That(rect.anchoredPosition.x, Is.EqualTo(120f));
+        }
+
+        private UISequenceClip Rotate(UISequenceStartValue fromMode, float from, UISequenceEndValue toMode, float to) => new()
+        {
+            duration = 1f,
+            target = _node.transform,
+            ease = UITransitionEase.Linear,
+            action = new UISequenceRotationAction
+            {
+                fromMode = fromMode,
+                fromValue = new Vector4(0f, 0f, from, 0f),
+                toMode = toMode,
+                toValue = new Vector4(0f, 0f, to, 0f),
+            },
+        };
+
+        private static void AssertRotation(Transform transform, float z) =>
+            Assert.That(Quaternion.Angle(transform.localRotation, Quaternion.Euler(0f, 0f, z)), Is.LessThan(0.01f), $"z={z}");
 
         private static Type EditorType(string name) => Type.GetType($"AlicizaX.UI.Editor.{name}, AlicizaX.Framework.Editor", true);
 

@@ -15,6 +15,32 @@ namespace AlicizaX.UI.Editor
         private const string PlayTooltip = "Preview the selected timeline from the playhead.";
         private static readonly string[] FromOptions = { "Original", "Value", "Previous clip" };
         private static readonly string[] ToOptions = { "Original", "Value" };
+        private const string ReverseTooltip =
+            "Close plays the Open timeline backwards; close clips are ignored. Callback clips are not mirrored.";
+
+        private static readonly UITransitionEase[] Eases =
+        {
+            UITransitionEase.Linear,
+            UITransitionEase.InQuad, UITransitionEase.OutQuad, UITransitionEase.InOutQuad,
+            UITransitionEase.InCubic, UITransitionEase.OutCubic, UITransitionEase.InOutCubic,
+            UITransitionEase.InSine, UITransitionEase.OutSine, UITransitionEase.InOutSine,
+            UITransitionEase.InBack, UITransitionEase.OutBack, UITransitionEase.InOutBack,
+            UITransitionEase.OutElastic, UITransitionEase.OutBounce,
+            UITransitionEase.Custom,
+        };
+
+        private static readonly string[] EaseNames =
+        {
+            "Linear",
+            "In Quad", "Out Quad", "In Out Quad",
+            "In Cubic", "Out Cubic", "In Out Cubic",
+            "In Sine", "Out Sine", "In Out Sine",
+            "In Back", "Out Back", "In Out Back",
+            "Out Elastic", "Out Bounce",
+            "Custom Curve",
+        };
+
+        private readonly List<UISequenceClip> _mirror = new();
         private readonly UISequenceTimeline _validation = new();
         private readonly List<UISequenceTimeline.Issue> _issues = new();
         private UISequenceTransition _transition;
@@ -22,7 +48,11 @@ namespace AlicizaX.UI.Editor
         private UISequenceTimelineView _timeline;
         private SerializedProperty _openClips;
         private SerializedProperty _closeClips;
+        private SerializedProperty _closeReversesOpen;
         private VisualElement _details;
+        private AlicizaRow _reverseRow;
+        private AlicizaPillToggle _reverseToggle;
+        private Button _addClip;
         private Label _timeLabel;
         private Label _issueLabel;
         private Label _previewHint;
@@ -36,14 +66,17 @@ namespace AlicizaX.UI.Editor
         private float _playFrom;
         private double _playStartedAt;
 
-        private SerializedProperty Clips => _opening ? _openClips : _closeClips;
-        private List<UISequenceClip> ClipData => _transition.GetClips(_opening);
+        /// <summary>关闭倒放打开：Close 页展示并预览镜像后的打开片段，只读。</summary>
+        private bool Reversed => !_opening && _transition.CloseReversesOpen;
+        private SerializedProperty Clips => _opening || Reversed ? _openClips : _closeClips;
+        private List<UISequenceClip> ClipData => _transition.GetClips(_opening || Reversed);
 
         private void OnEnable()
         {
             _transition = (UISequenceTransition)target;
             _openClips = Find("openClips");
             _closeClips = Find("closeClips");
+            _closeReversesOpen = Find("closeReversesOpen");
             _preview = new UISequencePreviewSession();
 
             Undo.undoRedoPerformed += OnUndo;
@@ -90,6 +123,17 @@ namespace AlicizaX.UI.Editor
             toolbar.Add(_timeLabel);
             AddButton(toolbar, "Restore", StopPreview, "End preview and restore the targets' original values.");
 
+            _reverseToggle = new AlicizaPillToggle();
+            _reverseToggle.SetValueWithoutNotify(_closeReversesOpen.boolValue);
+            _reverseToggle.RegisterValueChangedCallback(evt =>
+            {
+                _closeReversesOpen.boolValue = evt.newValue;
+                _selected = -1;
+                Commit(true, rebuildTracks: true);
+            });
+            _reverseRow = AlicizaEditorUI.AddRow(panel.Body, "Reverse Open", _reverseToggle);
+            _reverseRow.Caption.tooltip = ReverseTooltip;
+
             _timeline = new UISequenceTimelineView();
             _timeline.ClipSelected += SelectClip;
             _timeline.ClipMoved += SetClipTime;
@@ -100,9 +144,9 @@ namespace AlicizaX.UI.Editor
 
             var commands = MakeToolbar();
             commands.style.justifyContent = Justify.FlexEnd;
-            Button addClip = AlicizaEditorUI.CreateIconButton("+", "Add a clip at the playhead");
-            addClip.clicked += AddClip;
-            commands.Add(addClip);
+            _addClip = AlicizaEditorUI.CreateIconButton("+", "Add a clip at the playhead");
+            _addClip.clicked += AddClip;
+            commands.Add(_addClip);
             panel.Body.Add(commands);
             _previewHint = AlicizaEditorUI.CreateHint(string.Empty);
             panel.Body.Add(_previewHint);
@@ -145,20 +189,51 @@ namespace AlicizaX.UI.Editor
 
         private void RefreshTimeline(bool rebuildDetails, bool rebuildTracks = false)
         {
+            bool reversed = Reversed;
             List<UISequenceClip> clips = ClipData;
             _issues.Clear();
-            _validation.Prepare(clips, issues: _issues);
-            if (_selected >= clips.Count) _selected = clips.Count - 1;
+            _validation.Prepare(clips, issues: _issues, reversed: reversed);
+            if (reversed) _selected = -1;
+            else if (_selected >= clips.Count) _selected = clips.Count - 1;
 
-            _timeline.Refresh(clips, _issues, _validation.Duration, rebuildTracks);
+            _timeline.ReadOnly = reversed;
+            _timeline.Refresh(reversed ? Mirror(clips) : clips, _issues, _validation.Duration, rebuildTracks);
             if (rebuildTracks)
             {
                 _timeline.Select(_selected);
                 _openButton.EnableInClassList("alicia-button--accent", _opening);
                 _closeButton.EnableInClassList("alicia-button--accent", !_opening);
+                _reverseRow.style.display = _opening ? DisplayStyle.None : DisplayStyle.Flex;
+                _reverseToggle.SetValueWithoutNotify(_closeReversesOpen.boolValue);
+                _addClip.style.display = reversed ? DisplayStyle.None : DisplayStyle.Flex;
             }
             SetCursor(_cursor);
             UpdateSelection(rebuildDetails);
+        }
+
+        /// <summary>
+        /// 倒放展示用的片段：与打开片段一一对应（下标不变，问题提示仍能对上），按倒放轴镜像；
+        /// 回调不倒放，以停用样式留在镜像位置。
+        /// </summary>
+        private List<UISequenceClip> Mirror(List<UISequenceClip> clips)
+        {
+            float axis = _validation.ReverseAxis;
+            _mirror.Clear();
+            foreach (UISequenceClip clip in clips)
+            {
+                bool callback = clip.action is UISequenceCallbackAction;
+                _mirror.Add(new UISequenceClip
+                {
+                    enabled = clip.enabled && !callback,
+                    target = clip.target,
+                    start = Mathf.Max(0f, axis - clip.start - (callback ? 0f : clip.duration)),
+                    duration = clip.duration,
+                    ease = clip.ease,
+                    curve = clip.curve,
+                    action = clip.action,
+                });
+            }
+            return _mirror;
         }
 
         private void SelectClip(int index)
@@ -189,6 +264,11 @@ namespace AlicizaX.UI.Editor
         {
             _details.Clear();
             _issueLabel = null;
+            if (Reversed)
+            {
+                _details.Add(AlicizaEditorUI.CreateHint(ReverseTooltip + " Edit clips on the Open tab."));
+                return;
+            }
             if (_selected < 0)
             {
                 _details.Add(AlicizaEditorUI.CreateHint("Select a clip to edit it."));
@@ -244,7 +324,7 @@ namespace AlicizaX.UI.Editor
                     break;
                 case UISequencePropertyAction property:
                     AddSeconds(clip.FindPropertyRelative("duration"), "Duration (s)");
-                    AddEnum(clip.FindPropertyRelative("ease"), "Ease");
+                    AddEase(clip);
                     AddEndpoints(actionProperty, property.ValueFormat);
                     AddCustomFields(actionProperty);
                     break;
@@ -287,6 +367,31 @@ namespace AlicizaX.UI.Editor
                 else ApplyClipChanges();
             });
             AlicizaEditorUI.AddRow(_details, label, field);
+        }
+
+        private void AddEase(SerializedProperty clip)
+        {
+            SerializedProperty ease = clip.FindPropertyRelative("ease");
+            int index = System.Array.IndexOf(Eases, (UITransitionEase)ease.intValue);
+            var field = new AlicizaEnumField(EaseNames, Mathf.Max(0, index));
+            field.RegisterValueChangedCallback(evt =>
+            {
+                ease.intValue = (int)Eases[evt.newValue];
+                Commit(true);
+            });
+            AlicizaEditorUI.AddRow(_details, "Ease", field);
+            if (ease.intValue != (int)UITransitionEase.Custom) return;
+
+            SerializedProperty curve = clip.FindPropertyRelative("curve");
+            var curveField = new CurveField { value = curve.animationCurveValue };
+            curveField.style.flexGrow = 1f;
+            curveField.RegisterValueChangedCallback(evt =>
+            {
+                curve.animationCurveValue = evt.newValue;
+                Commit(false);
+            });
+            AlicizaEditorUI.AddRow(_details, "Curve", curveField).Caption.tooltip =
+                "Progress over normalized time (0..1). Values may overshoot or return, e.g. 0→1→0 for a punch.";
         }
 
         private void AddEndpoints(SerializedProperty action, UISequenceValueFormat format)
@@ -425,6 +530,7 @@ namespace AlicizaX.UI.Editor
                 start = source.action is UISequenceCallbackAction ? source.start : source.start + source.duration,
                 duration = source.duration,
                 ease = source.ease,
+                curve = source.curve,
                 action = action,
             });
         }
@@ -437,7 +543,8 @@ namespace AlicizaX.UI.Editor
             clip.FindPropertyRelative("target").objectReferenceValue = data.target;
             clip.FindPropertyRelative("start").floatValue = data.start;
             clip.FindPropertyRelative("duration").floatValue = data.duration;
-            clip.FindPropertyRelative("ease").enumValueIndex = (int)data.ease;
+            clip.FindPropertyRelative("ease").intValue = (int)data.ease;
+            clip.FindPropertyRelative("curve").animationCurveValue = data.curve ?? AnimationCurve.Linear(0f, 0f, 1f, 1f);
             clip.FindPropertyRelative("action").managedReferenceValue = data.action;
             _selected = index;
             Commit(true, rebuildTracks: true);
@@ -511,7 +618,7 @@ namespace AlicizaX.UI.Editor
 
         private bool BeginPreview()
         {
-            bool active = _preview.Begin(ClipData);
+            bool active = _preview.Begin(ClipData, Reversed);
             _previewHint.text = active ? string.Empty : "Preview needs a scene or Prefab Mode target and an available Animation Mode.";
             _previewHint.style.display = active ? DisplayStyle.None : DisplayStyle.Flex;
             return active;

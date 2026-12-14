@@ -1,9 +1,12 @@
 #if UNITY_EDITOR
 using System.Collections;
+using System.Collections.Generic;
 using AlicizaX.UI.Runtime;
 using NUnit.Framework;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.TestTools;
+using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
 namespace AlicizaX.UI.Tests
@@ -40,6 +43,31 @@ namespace AlicizaX.UI.Tests
             Assert.That(widget.State, Is.EqualTo(UIState.Destroyed));
             Assert.That(_fixture.Service.GetUI<UIProbeWindow>(), Is.Null);
             Assert.That(_fixture.Open(), Is.Not.SameAs(window));
+        }
+    }
+
+    public sealed class UIBlockPlayModeTests
+    {
+        private UIFixture _fixture;
+        [SetUp] public void SetUp() => _fixture = new UIFixture();
+        [TearDown] public void TearDown() => _fixture?.Dispose();
+
+        [UnityTest]
+        public IEnumerator ShownBlockInterceptsRaycasts()
+        {
+            _fixture.Service.SetUIBlock(10f);
+            // 等 Canvas 跑完一次批处理：Graphic.depth 在此之前为 -1，GraphicRaycaster 会直接跳过它
+            yield return null;
+
+            UIBlock block = _fixture.Root.GetComponentInChildren<UIBlock>();
+            Assert.That(block, Is.Not.Null);
+            var raycaster = block.GetComponent<GraphicRaycaster>();
+            RectTransform rect = block.rectTransform;
+            Vector2 center = RectTransformUtility.WorldToScreenPoint(raycaster.eventCamera, rect.TransformPoint(rect.rect.center));
+            var hits = new List<RaycastResult>();
+            raycaster.Raycast(new PointerEventData(null) { position = center }, hits);
+            Assert.That(hits.Exists(hit => hit.gameObject == block.gameObject), Is.True,
+                "遮挡层显示期间必须拦截射线。");
         }
     }
 

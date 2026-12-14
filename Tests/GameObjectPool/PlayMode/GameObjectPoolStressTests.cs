@@ -15,8 +15,8 @@ namespace AlicizaX.GameObjectPool.Tests
             Prefab("fx/a");
             Prefab("fx/b");
             Catalog(
-                Entry("fx/a", PoolPolicy.Burst, minIdle: 2, soft: 32, hard: 64, idle: 60f, group: "A"),
-                Entry("fx/b", PoolPolicy.Fixed, minIdle: 1, soft: 16, hard: 32, group: "B"));
+                Entry("fx/a", minIdle: 2, hard: 64, idle: 60f, group: "A"),
+                Entry("fx/b", minIdle: 1, hard: 32, idle: 0f, group: "B"));
             yield return Wait(Service.WarmupAsync("fx/a", 24));
             yield return Wait(Service.WarmupAsync("fx/b", 12));
             Ledger("fx/a", 24, 0, 24, true);
@@ -43,7 +43,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator WarmupAndCycleFourThousandInstancesKeepsLedger()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 4096, hard: 4096));
+            Catalog(Entry("fx/hit", hard: 4096));
             yield return Wait(Service.WarmupAsync("fx/hit", 4096), 8192);
             Ledger("fx/hit", 4096, 0, 4096, true);
             Assert.That(ExpandCount("fx/hit"), Is.EqualTo(4096));

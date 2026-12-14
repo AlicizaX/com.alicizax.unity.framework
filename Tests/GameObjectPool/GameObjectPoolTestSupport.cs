@@ -106,7 +106,7 @@ namespace AlicizaX.GameObjectPool.Tests
         }
     }
 
-    internal sealed class PoolableProbe : MonoBehaviour, IGameObjectPoolable
+    internal class PoolableProbe : MonoBehaviour, IGameObjectPoolable
     {
         public int Spawns;
         public int Despawns;
@@ -152,7 +152,12 @@ namespace AlicizaX.GameObjectPool.Tests
         }
     }
 
-    internal sealed class CountingPoolable : MonoBehaviour, IGameObjectPoolable
+    /// <summary>显式接管可见性的根节点探针。</summary>
+    internal sealed class VisibilityOwnerProbe : PoolableProbe, IGameObjectPoolVisibilityOwner
+    {
+    }
+
+    internal class CountingPoolable : MonoBehaviour, IGameObjectPoolable
     {
         public int Spawns;
         public int Despawns;
@@ -162,6 +167,37 @@ namespace AlicizaX.GameObjectPool.Tests
         public void OnDespawn() => Despawns++;
 
         public void OnPooledDestroy() { }
+    }
+
+    internal sealed class CountingVisibilityOwner : CountingPoolable, IGameObjectPoolVisibilityOwner
+    {
+    }
+
+    /// <summary>记录 OnEnable 时的世界位置，用来证明位姿在激活之前已经设置好。</summary>
+    [ExecuteAlways]
+    internal sealed class EnablePoseProbe : MonoBehaviour
+    {
+        public int Enables;
+        public Vector3 PositionAtEnable;
+
+        private void OnEnable()
+        {
+            Enables++;
+            PositionAtEnable = transform.position;
+        }
+    }
+
+    /// <summary>Awake 忙等超过预热的每帧收编预算：异步预热每帧恰好收编一个实例，测试可以稳定地停在预热中途。</summary>
+    [ExecuteAlways]
+    internal sealed class SlowAwakeProbe : MonoBehaviour
+    {
+        private void Awake()
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.Elapsed.TotalMilliseconds < 2.0)
+            {
+            }
+        }
     }
 
     internal sealed class ChildOnlyMarker : MonoBehaviour
@@ -191,11 +227,26 @@ namespace AlicizaX.GameObjectPool.Tests
             ((IServiceLifecycle)Service).Initialize(null);
             Config = ScriptableObject.CreateInstance<PoolConfigScriptableObject>();
             Owned.Add(Config);
+#if UNITY_EDITOR
+            if (!Application.isPlaying)
+                UnityEditor.EditorApplication.update += DrivePlayerLoop;
+#endif
         }
+
+#if UNITY_EDITOR
+        /// <summary>
+        /// 编辑模式下 Player Loop 不会逐帧运行，依赖它推进的异步操作（预热用的 InstantiateAsync）会停住：
+        /// 让每次编辑器更新都跑一次 Player Loop，测试帧与 Play Mode 的帧语义一致。
+        /// </summary>
+        private static void DrivePlayerLoop() => UnityEditor.EditorApplication.QueuePlayerLoopUpdate();
+#endif
 
         [TearDown]
         public void TearDownPool()
         {
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.update -= DrivePlayerLoop;
+#endif
             var instances = new List<GameObject>();
             if (Service != null)
             {
@@ -240,10 +291,15 @@ namespace AlicizaX.GameObjectPool.Tests
             return value;
         }
 
-        internal GameObject Prefab(string location, bool poolable = false, bool childMarker = false, bool rootMarker = false, bool childPoolables = false)
+        internal GameObject Prefab(string location, bool poolable = false, bool childMarker = false, bool rootMarker = false, bool childPoolables = false,
+            bool visibilityOwner = false, bool slowAwake = false)
         {
             var go = Keep(new GameObject(location.Replace('/', '_')));
-            if (poolable)
+            if (slowAwake)
+                go.AddComponent<SlowAwakeProbe>();
+            if (visibilityOwner)
+                go.AddComponent<VisibilityOwnerProbe>().Owner = go;
+            else if (poolable)
                 go.AddComponent<PoolableProbe>().Owner = go;
             if (childPoolables)
             {
@@ -269,13 +325,14 @@ namespace AlicizaX.GameObjectPool.Tests
             return go;
         }
 
+        /// <summary>永不因空闲超时回收。</summary>
+        internal const float Never = float.PositiveInfinity;
+
         internal static PoolEntry Entry(
             string path,
-            PoolPolicy policy = PoolPolicy.Burst,
             int minIdle = 0,
-            int soft = 8,
             int hard = 16,
-            float idle = 15f,
+            float idle = PoolEntry.DefaultIdleSeconds,
             bool unload = true,
             int priority = 0,
             string group = null,
@@ -286,9 +343,7 @@ namespace AlicizaX.GameObjectPool.Tests
                 entryName = name ?? PoolEntry.DefaultEntryName,
                 group = group ?? PoolEntry.DefaultGroup,
                 assetPath = path,
-                policy = policy,
                 minIdle = minIdle,
-                softCapacity = soft,
                 hardCapacity = hard,
                 idleSeconds = idle,
                 unloadPrefab = unload,
@@ -411,6 +466,35 @@ namespace AlicizaX.GameObjectPool.Tests
             Assert.Throws<OperationCanceledException>(() => awaiter.GetResult());
         }
 
+        /// <summary>等到预热已收编至少一个实例且仍在进行中（配合 slowAwake 的 Prefab 使用）。</summary>
+        internal static IEnumerator UntilWarming(RuntimeGameObjectPool pool, UniTask warmup)
+        {
+            for (int frame = 0; pool.TotalCount == 0 && frame < 180; frame++)
+                yield return null;
+            Assert.That(pool.TotalCount, Is.GreaterThan(0), "预热没有开始收编。");
+            Assert.That(warmup.Status, Is.EqualTo(UniTaskStatus.Pending), "预热必须仍在进行中，才能验证被打断。");
+        }
+
+        /// <summary>场景里带 T 组件的对象数，不含注册为 Prefab 的源对象：用来确认被丢弃的克隆没有遗留。</summary>
+        internal int LiveCopies<T>() where T : Component
+        {
+            int count = 0;
+            foreach (T component in UnityObjectQuery.FindAllIncludingInactive<T>())
+            {
+                if (!Loader.Prefabs.ContainsValue(component.gameObject))
+                    count++;
+            }
+
+            return count;
+        }
+
+        /// <summary>预热暂存节点下还未收编（或未销毁）的克隆数。</summary>
+        internal int StagedCount()
+        {
+            Transform staging = Read<Transform>(Service, "_warmupStagingRoot");
+            return staging == null ? 0 : staging.childCount;
+        }
+
         internal int DestroyCount(string location) => Read<int>(RuntimePool(location), "_destroyCount");
         internal int HitCount(string location) => Read<int>(RuntimePool(location), "_hitCount");
         internal int MissCount(string location) => Read<int>(RuntimePool(location), "_missCount");
@@ -422,7 +506,7 @@ namespace AlicizaX.GameObjectPool.Tests
         internal int InactiveTail(string location) => Read<int>(RuntimePool(location), "_inactiveTail");
         internal bool PrefabLoading(string location) => Read<UniTaskCompletionSource<GameObject>>(RuntimePool(location), "_prefabLoadCompletionSource") != null;
         internal int LoadVersion(string location) => Read<int>(RuntimePool(location), "_loadVersion");
-        internal int RetainTarget(string location) => Read<int>(RuntimePool(location), "_retainTarget");
+        internal int ColdLoadCount(string location) => Read<int>(RuntimePool(location), "_coldLoadCount");
 
         internal void RaiseLowMemory()
         {

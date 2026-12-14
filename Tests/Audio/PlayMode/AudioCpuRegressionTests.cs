@@ -50,8 +50,8 @@ namespace AlicizaX.Audio.Tests
                     {
                         int index = (i * 7919) & (capacity - 1);
                         if (f.Audio.Preload(names[index], AudioCachePolicy.Ttl)) hits++;
-                        f.Audio.RetainClip(entries[index]);
-                        f.Audio.ReleaseClip(entries[index]);
+                        f.Audio.ClipCache.Retain(entries[index]);
+                        f.Audio.ClipCache.Release(entries[index]);
                     }
                 }, () => Assert.That(hits, Is.EqualTo(100000)));
                 f.CheckOwnership();
@@ -77,7 +77,7 @@ namespace AlicizaX.Audio.Tests
                 double median = Measure("resident-idle-tick-" + capacity, 100000, () =>
                 {
                     for (int i = 0; i < 100000; i++) f.Tick();
-                }, () => Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(capacity)));
+                }, () => Assert.That(f.ClipCount, Is.EqualTo(capacity)));
                 Assert.That(f.Loader.LiveHandles, Is.EqualTo(capacity));
                 f.CheckOwnership();
                 if (capacity == 16) smallest = median;
@@ -90,23 +90,23 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(voices: 32);
             f.Clip("a");
-            // Demand creates one source; the measured loop needs no additional storage.
-            ulong first = f.Audio.Play(AudioType.Sound, "a", true);
-            Assert.That(first, Is.Not.Zero);
+            // 按需创建一个声源，测量循环中不再需要额外存储
+            var looping = AudioPlayDesc.Address(AudioType.Sound, "a").Looping();
+            AudioHandle first = f.Play(looping);
             f.Audio.Stop(first);
             int stopped = 0;
             Measure("cached-play-stop", 10000, () =>
             {
                 stopped = 0;
-                for (int i = 0; i < 10000; i++) if (f.Audio.Stop(f.Audio.Play(AudioType.Sound, "a", true))) stopped++;
+                for (int i = 0; i < 10000; i++) if (f.Audio.Stop(f.Audio.Play(looping))) stopped++;
             }, () => Assert.That(stopped, Is.EqualTo(10000)));
             f.CheckOwnership();
-            for (int i = 0; i < 32; i++) Assert.That(f.Audio.Play(AudioType.Sound, "a", true), Is.Not.Zero);
+            for (int i = 0; i < 32; i++) f.Play(looping);
             int accepted = 0;
             Measure("steal-32", 10000, () =>
             {
                 accepted = 0;
-                for (int i = 0; i < 10000; i++) if (f.Audio.Play(AudioType.Sound, "a", true) != 0) accepted++;
+                for (int i = 0; i < 10000; i++) if (f.Audio.Play(looping).IsValid) accepted++;
             }, () => { Assert.That(accepted, Is.EqualTo(10000)); f.CheckActive(AudioType.Sound, 32, 32); });
             Measure("active-tick-32", 1000, () =>
             {

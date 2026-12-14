@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using AlicizaX.Audio.Runtime;
 using NUnit.Framework;
@@ -13,18 +14,18 @@ namespace AlicizaX.Audio.Tests
         public void GlobalMutePreservesPlaybackAndRestoresTheLatestClampedVolume()
         {
             using var f = new AudioFixture();
-            ulong handle = f.Audio.Play(AudioType.Music, f.Clip("a"), true);
-            f.Audio.Volume = 2f;
-            Assert.That(f.Audio.Volume, Is.EqualTo(1f));
+            AudioHandle handle = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.Clip("a")).Looping());
+            f.Audio.Master.Volume = 2f;
+            Assert.That(f.Audio.Master.Volume, Is.EqualTo(1f));
             Assert.That(AudioListener.volume, Is.EqualTo(1f));
-            f.Audio.Enable = false;
-            f.Audio.Volume = 0.25f;
+            f.Audio.Master.Muted = true;
+            f.Audio.Master.Volume = 0.25f;
             Assert.That(AudioListener.volume, Is.Zero);
-            Assert.That(f.Audio.IsPlaying(handle), Is.True);
-            f.Audio.Enable = true;
+            Assert.That(f.IsPlaying(handle), Is.True, "Muting keeps playback running.");
+            f.Audio.Master.Muted = false;
             Assert.That(AudioListener.volume, Is.EqualTo(0.25f));
-            f.Audio.Volume = -1f;
-            Assert.That(f.Audio.Volume, Is.Zero);
+            f.Audio.Master.Volume = -1f;
+            Assert.That(f.Audio.Master.Volume, Is.Zero);
             Assert.That(AudioListener.volume, Is.Zero);
         }
 
@@ -37,37 +38,43 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             string parameter = type + "Volume";
-            f.Audio.SetCategoryVolume(type, -1);
-            Assert.That(f.Audio.GetCategoryVolume(type), Is.EqualTo(0.0001f));
+            f.Audio.Bus(type).Volume = -1;
+            Assert.That(f.Audio.Bus(type).Volume, Is.Zero);
             Assert.That(f.Mixer.GetFloat(parameter, out float decibels), Is.True);
             Assert.That(decibels, Is.EqualTo(-80f).Within(0.001f));
-            f.Audio.SetCategoryVolume(type, 2);
-            Assert.That(f.Audio.GetCategoryVolume(type), Is.EqualTo(1));
-            f.Audio.SetCategoryEnable(type, false);
-            f.Audio.SetCategoryVolume(type, 0.5f);
+            f.Audio.Bus(type).Volume = 2;
+            Assert.That(f.Audio.Bus(type).Volume, Is.EqualTo(1));
+            f.Audio.Bus(type).Enabled = false;
+            f.Audio.Bus(type).Volume = 0.5f;
             f.Mixer.GetFloat(parameter, out decibels);
             Assert.That(decibels, Is.EqualTo(-80f).Within(0.001f));
-            f.Audio.SetCategoryEnable(type, true);
+            f.Audio.Bus(type).Enabled = true;
             f.Mixer.GetFloat(parameter, out decibels);
             Assert.That(decibels, Is.EqualTo(-6.0206f).Within(0.001f));
-            for (int i = 0; i < (int)AudioType.Max; i++)
-                if ((AudioType)i != type) Assert.That(f.Audio.GetCategoryVolume((AudioType)i), Is.EqualTo(1f));
+            f.Audio.Bus(type).Muted = true;
+            f.Mixer.GetFloat(parameter, out decibels);
+            Assert.That(decibels, Is.EqualTo(-80f).Within(0.001f));
+            f.Audio.Bus(type).Muted = false;
+            f.Mixer.GetFloat(parameter, out decibels);
+            Assert.That(decibels, Is.EqualTo(-6.0206f).Within(0.001f));
+            for (int i = 0; i < AudioTypes.Count; i++)
+                if ((AudioType)i != type) Assert.That(f.Audio.Bus((AudioType)i).Volume, Is.EqualTo(1f));
         }
 
         [Test]
         public void WarmupBoundsCapacityWithoutLeasingClipsOrStealingAnActiveVoice()
         {
             using var f = new AudioFixture(voices: 4);
-            f.Audio.Warmup(AudioType.Sound, -1);
-            f.Audio.Warmup((AudioType)999, 10);
+            f.Audio.Bus(AudioType.Sound).Prewarm(-1);
+            Assert.Throws<ArgumentOutOfRangeException>(() => f.Audio.Bus((AudioType)999));
             f.CheckActive(AudioType.Sound, 0, 0);
-            f.Audio.Warmup(AudioType.Sound, 2);
+            f.Audio.Bus(AudioType.Sound).Prewarm(2);
             f.CheckActive(AudioType.Sound, 0, 2);
-            ulong playing = f.Audio.Play(AudioType.Sound, f.Clip("a"), true);
-            f.Audio.Warmup(AudioType.Sound, 100);
-            f.Audio.Warmup(AudioType.Sound, 1);
+            AudioHandle playing = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.Clip("a")).Looping());
+            f.Audio.Bus(AudioType.Sound).Prewarm(100);
+            f.Audio.Bus(AudioType.Sound).Prewarm(1);
             f.CheckActive(AudioType.Sound, 1, 4);
-            Assert.That(f.Audio.IsPlaying(playing), Is.True);
+            Assert.That(f.IsPlaying(playing), Is.True);
             Assert.That(f.Loader.Loads, Is.Zero);
             f.CheckActive(AudioType.Music, 0, 0);
             f.CheckOwnership();

@@ -40,6 +40,7 @@ namespace AlicizaX.UI.Runtime
         CanvasGroupAlpha,
         GraphicColor,
         ImageFillAmount,
+        LocalEulerAngles,
     }
 
     internal enum UISequenceStartValue
@@ -84,6 +85,9 @@ namespace AlicizaX.UI.Runtime
         public abstract void Write(Component target, Vector4 value);
 
         internal virtual bool WritesFullValue => true;
+
+        /// <summary>目标当前值是否仍是上次写入的值。同一状态有多种表示的属性（如欧拉角）需要重写。</summary>
+        internal virtual bool IsSameValue(Vector4 written, Vector4 current) => written == current;
 
         internal virtual Vector4 MergeWrittenValue(Vector4 value, Vector4 current) => value;
 

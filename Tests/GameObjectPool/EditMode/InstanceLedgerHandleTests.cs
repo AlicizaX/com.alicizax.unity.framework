@@ -13,7 +13,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void SpawnHitUsesInactiveTailAndTrimUsesInactiveHead()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", PoolPolicy.Fixed, minIdle: 0, soft: 8, hard: 16));
+            Catalog(Entry("fx/hit", hard: 16, idle: 0f));
             Service.LoadPrefab("fx/hit");
             GameObject first = MustSpawn("fx/hit");
             GameObject second = MustSpawn("fx/hit");
@@ -118,7 +118,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void OnPooledDestroyExceptionDoesNotAbortTrimOrLeaveLiveLease()
         {
             Prefab("fx/hit", poolable: true);
-            Catalog(Entry("fx/hit", PoolPolicy.Fixed, minIdle: 0, soft: 8, hard: 8));
+            Catalog(Entry("fx/hit", hard: 8, idle: 0f));
             Service.LoadPrefab("fx/hit");
             GameObject first = MustSpawn("fx/hit");
             GameObject second = MustSpawn("fx/hit");
@@ -153,7 +153,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void ThousandInstancesKeepIdleLinksAndLedger()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 1024, hard: 1024));
+            Catalog(Entry("fx/hit", hard: 1024));
             FillIdle("fx/hit", 1024);
             Assert.That(ExpandCount("fx/hit"), Is.EqualTo(1024));
             for (int i = 0; i < 1024; i++)
@@ -170,7 +170,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void DestroyedSlotIsReusedByTheNextInstance()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", PoolPolicy.Fixed, minIdle: 0, soft: 8, hard: 16));
+            Catalog(Entry("fx/hit", hard: 16, idle: 0f));
             Service.LoadPrefab("fx/hit");
             GameObject first = MustSpawn("fx/hit");
             int slotIndex = first.GetComponent<GameObjectPoolHandle>().SlotIndex;
@@ -189,7 +189,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void SlotStorageGrowsWithoutLosingIdleLinks()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 256, hard: 256));
+            Catalog(Entry("fx/hit", hard: 256));
             FillIdle("fx/hit", 130);
             Assert.That(ExpandCount("fx/hit"), Is.EqualTo(130));
             for (int i = 0; i < 130; i++)

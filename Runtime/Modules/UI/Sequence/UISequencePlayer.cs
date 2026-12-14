@@ -23,15 +23,17 @@ namespace AlicizaX.UI.Runtime
 
         internal UISequencePlayer(UISequenceTransition owner) => _owner = owner;
 
-        internal UniTask Play(IReadOnlyList<UISequenceClip> clips, int clipRevision, bool opening, bool snap, bool unscaled)
+        /// <param name="reversed">关闭时倒放打开时间线：clips 传打开片段，与打开共用同一份 layout。</param>
+        internal UniTask Play(IReadOnlyList<UISequenceClip> clips, int clipRevision, bool opening, bool reversed, bool snap,
+            bool unscaled)
         {
             bool interrupted = _playing;
             if (interrupted) Finish();
-            UISequenceTimeline.Layout layout = opening
+            UISequenceTimeline.Layout layout = opening || reversed
                 ? (_openLayout ??= new UISequenceTimeline.Layout())
                 : (_closeLayout ??= new UISequenceTimeline.Layout());
             layout.Update(clips, clipRevision);
-            int version = _timeline.Prepare(layout, opening, interrupted);
+            int version = _timeline.Prepare(layout, opening, interrupted, reversed: reversed);
             List<UISequenceTimeline.Marker> markers = _timeline.Markers;
             _opening = opening;
             _nextMarker = 0;
@@ -47,7 +49,8 @@ namespace AlicizaX.UI.Runtime
                 }
 
                 _parallel = _timeline.TryGetParallelTiming(out _timing);
-                if (!(_parallel ? _timeline.StartParallel() : _timeline.Sample(0f))) return UniTask.CompletedTask;
+                if (!(_parallel ? _timeline.StartParallel(_timing.Evaluate(0f)) : _timeline.Sample(0f)))
+                    return UniTask.CompletedTask;
                 if (_duration <= 0f && markers.Count == 0)
                 {
                     Complete(version);
@@ -74,8 +77,7 @@ namespace AlicizaX.UI.Runtime
             if (_nextMarkerTime <= time && !InvokeMarkers(version, time, false)) return false;
             if (_parallel)
             {
-                if (!_timeline.SampleParallel(time, _timing.Evaluate(time), time <= _timing.Start, time >= _timing.End))
-                    return false;
+                if (!_timeline.SampleParallel(time, _timing.Evaluate(time))) return false;
             }
             else if (!_timeline.Sample(time))
             {
@@ -123,8 +125,7 @@ namespace AlicizaX.UI.Runtime
         }
 
         private bool SampleMarker(in UISequenceTimeline.Marker marker) => _parallel
-            ? _timeline.SampleParallel(marker.Time, marker.ParallelProgress, marker.Time <= _timing.Start,
-                marker.Time >= _timing.End)
+            ? _timeline.SampleParallel(marker.Time, marker.ParallelProgress)
             : _timeline.Sample(marker.Time);
 
         private void Finish()

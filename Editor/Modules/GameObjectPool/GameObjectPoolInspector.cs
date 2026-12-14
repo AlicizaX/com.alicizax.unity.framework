@@ -162,7 +162,7 @@ namespace AlicizaX
             AlicizaFoldoutCard card = AlicizaEditorUI.CreateFoldoutCard(GetEntryLabel(snapshot), expanded);
             card.Meta.text = $"A{snapshot.activeCount}/I{snapshot.inactiveCount}/T{snapshot.totalCount} | Hit {snapshot.hitCount}/{snapshot.spawnCount}";
             card.Actions.Add(AlicizaEditorUI.CreateBadge(
-                snapshot.policy.ToString().ToUpperInvariant(),
+                "IDLE " + FormatIdleTimeout(snapshot.idleSeconds),
                 AlicizaValueTone.Accent));
 
             card.ExpandedChanged += value =>
@@ -210,13 +210,11 @@ namespace AlicizaX
                 "Location",
                 snapshot.location,
                 string.IsNullOrEmpty(snapshot.location) ? AlicizaValueTone.Muted : AlicizaValueTone.Default);
-            AlicizaEditorUI.AddValueRow(parent, "Policy", snapshot.policy.ToString());
-            AlicizaEditorUI.AddValueRow(parent, "Min Idle", snapshot.minIdle.ToString());
-            AlicizaEditorUI.AddValueRow(parent, "Retain Target", snapshot.retainTarget.ToString());
             AlicizaEditorUI.AddValueRow(
                 parent,
-                "Soft / Hard",
-                $"{snapshot.softCapacity} / {snapshot.hardCapacity}");
+                "Min Idle / Hard",
+                $"{snapshot.minIdle} / {snapshot.hardCapacity}");
+            AlicizaEditorUI.AddValueRow(parent, "Idle Timeout", FormatIdleTimeout(snapshot.idleSeconds));
             AlicizaEditorUI.AddValueRow(parent, "Unload Prefab", snapshot.unloadPrefab ? "Yes" : "No");
             AlicizaEditorUI.AddValueRow(
                 parent,
@@ -257,6 +255,11 @@ namespace AlicizaX
                 "Destroy",
                 snapshot.destroyCount.ToString(),
                 snapshot.destroyCount > 0 ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
+            AlicizaEditorUI.AddValueRow(
+                counters.Body,
+                "Cold Load",
+                snapshot.coldLoadCount.ToString(),
+                snapshot.coldLoadCount > 0 ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
             AlicizaEditorUI.AddValueRow(counters.Body, "Peak Active", snapshot.peakActive.ToString());
 
             BuildPoolActions(parent, debugService, snapshot);
@@ -398,6 +401,11 @@ namespace AlicizaX
         private static string FormatSeconds(float seconds)
         {
             return $"{seconds:F2}s";
+        }
+
+        private static string FormatIdleTimeout(float seconds)
+        {
+            return float.IsPositiveInfinity(seconds) ? "∞" : $"{seconds:0.##}s";
         }
 
         private int GetDebugSnapshots(IGameObjectPoolDebugService debugService)

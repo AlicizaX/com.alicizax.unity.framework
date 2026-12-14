@@ -31,15 +31,12 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             var clip = f.Clip("a");
-            var options = new AudioPlayOptions { CachePolicy = policy };
-            ulong addressHandle = f.Audio.Play(category, "a", true, 0.5f, options);
-            ulong borrowedHandle = f.Audio.Play(category, clip, true);
-            Assert.That(addressHandle, Is.Not.Zero);
-            Assert.That(borrowedHandle, Is.Not.Zero);
+            AudioHandle addressHandle = f.Play(AudioPlayDesc.Address(category, "a").Looping().WithVolume(0.5f).WithCache(policy));
+            AudioHandle borrowedHandle = f.Play(AudioPlayDesc.Clip(category, clip).Looping());
             Assert.That(f.Entry("a").RefCount, Is.EqualTo(1));
             f.Audio.Stop(addressHandle);
-            Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(policy == AudioCachePolicy.None ? 0 : 1));
-            Assert.That(f.Audio.IsPlaying(borrowedHandle), Is.True);
+            Assert.That(f.ClipCount, Is.EqualTo(policy == AudioCachePolicy.None ? 0 : 1));
+            Assert.That(f.IsPlaying(borrowedHandle), Is.True);
             f.Audio.Stop(borrowedHandle);
             Assert.That(clip, Is.Not.Null, "Caller-owned clips must never be destroyed by Audio.");
             f.CheckIdle();
@@ -53,13 +50,13 @@ namespace AlicizaX.Audio.Tests
             using var f = new AudioFixture(voices: 2);
             var clip = f.Clip("a");
             AudioFixture.Set(f.Groups[0], "m_SourcePriority", 256);
-            var options = new AudioPlayOptions { Priority = priority };
-            ulong oldest = f.Audio.Play(AudioType.Sound, clip, true, 1, options);
-            ulong newer = f.Audio.Play(AudioType.Sound, clip, true, 1, options);
-            ulong latest = f.Audio.Play(AudioType.Sound, clip, true, 1, options);
-            Assert.That(f.Audio.IsPlaying(oldest), Is.False);
-            Assert.That(f.Audio.IsPlaying(newer), Is.True);
-            Assert.That(f.Audio.IsPlaying(latest), Is.True);
+            var desc = AudioPlayDesc.Clip(AudioType.Sound, clip).Looping().WithPriority(priority);
+            AudioHandle oldest = f.Play(desc);
+            AudioHandle newer = f.Play(desc);
+            AudioHandle latest = f.Play(desc);
+            Assert.That(f.IsPlaying(oldest), Is.False);
+            Assert.That(f.IsPlaying(newer), Is.True);
+            Assert.That(f.IsPlaying(latest), Is.True);
             f.Audio.Stop(newer);
             f.Audio.Stop(latest);
             f.CheckIdle();
@@ -70,7 +67,7 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(voices: 32);
             var clip = f.Clip("a");
-            var active = new List<(ulong handle, int priority)>();
+            var active = new List<(AudioHandle handle, int priority)>();
             var random = new System.Random(716);
             for (int i = 0; i < 10000; i++)
             {
@@ -85,23 +82,22 @@ namespace AlicizaX.Audio.Tests
                 int victim = 0;
                 for (int j = 1; j < active.Count; j++)
                     if (active[j].priority < active[victim].priority) victim = j;
-                var options = new AudioPlayOptions { Priority = priority };
-                ulong handle = f.Audio.Play(AudioType.Sound, clip, true, 1, options);
+                var error = f.TryPlay(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping().WithPriority(priority), out AudioHandle handle);
                 if (active.Count == 32 && priority < active[victim].priority)
                 {
-                    Assert.That(handle, Is.Zero);
+                    Assert.That(error, Is.EqualTo(AudioPlayError.NoVoice));
                     continue;
                 }
                 if (active.Count == 32)
                 {
-                    Assert.That(f.Audio.IsPlaying(active[victim].handle), Is.False);
+                    Assert.That(f.IsPlaying(active[victim].handle), Is.False);
                     active.RemoveAt(victim);
                 }
-                Assert.That(handle, Is.Not.Zero);
+                Assert.That(error, Is.EqualTo(AudioPlayError.None));
                 active.Add((handle, priority));
             }
-            foreach (var voice in active) Assert.That(f.Audio.IsPlaying(voice.handle), Is.True);
-            f.Audio.StopAll(false);
+            foreach (var voice in active) Assert.That(f.IsPlaying(voice.handle), Is.True);
+            f.Audio.Master.StopAll();
             f.CheckIdle();
         }
 
@@ -110,14 +106,19 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(voices: 1);
             var clip = f.Clip("a");
-            ulong handle = f.Audio.Play(AudioType.Sound, clip, true);
-            Assert.That(f.Audio.Play(AudioType.Sound, (string)null), Is.Zero);
-            Assert.That(f.Audio.Play(AudioType.Sound, (AudioClip)null), Is.Zero);
-            Assert.That(f.Audio.Play((AudioType)999, clip), Is.Zero);
-            Assert.That(f.Audio.PlayFollow(AudioType.Sound, clip, null, Vector3.zero), Is.Zero);
-            Assert.That(f.Audio.IsPlaying(handle), Is.True);
-            Assert.That(f.Audio.Stop(ulong.MaxValue), Is.False);
-            Assert.That(f.Audio.SetVolume(0, 1), Is.False);
+            AudioHandle handle = f.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
+            Assert.That(f.TryPlay(AudioPlayDesc.Address(AudioType.Sound, null), out _), Is.EqualTo(AudioPlayError.InvalidPayload));
+            Assert.That(f.TryPlay(AudioPlayDesc.Address(AudioType.Sound, string.Empty), out _), Is.EqualTo(AudioPlayError.InvalidPayload));
+            Assert.That(f.TryPlay(AudioPlayDesc.Clip(AudioType.Sound, null), out _), Is.EqualTo(AudioPlayError.InvalidPayload));
+            Assert.That(f.TryPlay(AudioPlayDesc.Clip((AudioType)999, clip), out _), Is.EqualTo(AudioPlayError.InvalidType));
+            Assert.That(f.TryPlay(AudioPlayDesc.Clip(AudioType.Sound, clip).Follow(null), out _), Is.EqualTo(AudioPlayError.InvalidArgument));
+            Assert.That(f.TryPlay(default, out _), Is.EqualTo(AudioPlayError.InvalidPayload));
+            Assert.That(f.Audio.Play(AudioType.Sound, (AudioClip)null), Is.EqualTo(AudioHandle.None));
+            Assert.That(f.IsPlaying(handle), Is.True);
+            Assert.That(f.Audio.Stop(new AudioHandle(ulong.MaxValue)), Is.False);
+            Assert.That(f.Audio.SetVolume(AudioHandle.None, 1), Is.False);
+            Assert.That(f.Audio.SetPaused(AudioHandle.None, true), Is.False);
+            Assert.That(f.Audio.GetState(AudioHandle.None), Is.EqualTo(AudioPlaybackState.None));
         }
 
         [Test]
@@ -125,8 +126,7 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             f.Clip("a");
-            var options = new AudioPlayOptions { FadeInSeconds = 0.5f, Pitch = 1.25f };
-            ulong handle = f.Audio.Play(AudioType.Music, "a", true, 0.8f, options);
+            AudioHandle handle = f.Play(AudioPlayDesc.Address(AudioType.Music, "a").Looping().WithVolume(0.8f).WithFade(0.5f).WithPitch(1.25f));
             var source = f.Source(handle);
             Assert.That(source.volume, Is.Zero.Within(0.001f));
             Assert.That(source.pitch, Is.EqualTo(1.25f));
@@ -137,9 +137,9 @@ namespace AlicizaX.Audio.Tests
             Assert.That(source.volume, Is.EqualTo(0.6f).Within(0.001f));
             f.Audio.Stop(handle, 0.5f);
             f.Tick(0.25f);
-            Assert.That(f.Audio.IsPlaying(handle), Is.True);
+            Assert.That(f.IsPlaying(handle), Is.True);
             f.Tick(0.25f);
-            Assert.That(f.Audio.IsPlaying(handle), Is.False);
+            Assert.That(f.IsPlaying(handle), Is.False);
             Assert.That(source.clip, Is.Null);
             f.CheckIdle();
         }
@@ -149,22 +149,22 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             f.Clip("short", 0.02f);
-            ulong handle = f.Audio.Play(AudioType.Sound, "short");
+            AudioHandle handle = f.Audio.Play(AudioType.Sound, "short");
             double deadline = Time.realtimeSinceStartupAsDouble + 2;
-            while (f.Audio.IsPlaying(handle) && Time.realtimeSinceStartupAsDouble < deadline)
+            while (f.IsPlaying(handle) && Time.realtimeSinceStartupAsDouble < deadline)
             {
                 yield return null;
                 f.Tick();
             }
-            Assert.That(f.Audio.IsPlaying(handle), Is.False);
+            Assert.That(f.IsPlaying(handle), Is.False);
             var target = f.Resources.Keep(new GameObject("follow"));
-            handle = f.Audio.PlayFollow(AudioType.Ambient, "short", target.transform, Vector3.one, true);
+            handle = f.Play(AudioPlayDesc.Address(AudioType.Ambient, "short").Follow(target.transform, Vector3.one).Looping());
             target.transform.position = new Vector3(2, 3, 4);
             f.Tick();
             Assert.That(f.Source(handle).transform.position, Is.EqualTo(target.transform.position + Vector3.one));
             target.SetActive(false);
             f.Tick();
-            Assert.That(f.Audio.IsPlaying(handle), Is.False);
+            Assert.That(f.IsPlaying(handle), Is.False);
             f.CheckIdle();
         }
 
@@ -173,19 +173,20 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             var clip = f.Clip("a");
-            var spatial = new AudioSpatialOptions { Override = true, SpatialBlend = 0.75f, MinDistance = 3, MaxDistance = 20, RolloffMode = AudioRolloffMode.Linear };
-            ulong sound = f.Audio.Play3D(AudioType.Sound, clip, new Vector3(1, 2, 3), true, 1, spatial, default);
-            ulong music = f.Audio.Play(AudioType.Music, clip, true);
+            var spatial = new AudioSpatialOptions(0.75f, 3, 20, AudioRolloffMode.Linear);
+            AudioHandle sound = f.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).At(new Vector3(1, 2, 3)).Looping().WithSpatial(spatial));
+            AudioHandle music = f.Play(AudioPlayDesc.Clip(AudioType.Music, clip).Looping());
             var source = f.Source(sound);
             Assert.That(source.minDistance, Is.EqualTo(3));
             Assert.That(source.maxDistance, Is.EqualTo(20));
             Assert.That(source.spatialBlend, Is.EqualTo(0.75f));
-            f.Audio.SetCategoryEnable(AudioType.Sound, false);
-            Assert.That(f.Audio.IsPlaying(sound), Is.False);
-            Assert.That(f.Audio.Play(AudioType.Sound, clip), Is.Zero);
-            Assert.That(f.Audio.IsPlaying(music), Is.True);
-            f.Audio.SetCategoryEnable(AudioType.Sound, true);
-            Assert.That(f.Audio.Play(AudioType.Sound, clip), Is.Not.Zero);
+            Assert.That(source.rolloffMode, Is.EqualTo(AudioRolloffMode.Linear));
+            f.Audio.Bus(AudioType.Sound).Enabled = false;
+            Assert.That(f.IsPlaying(sound), Is.False);
+            Assert.That(f.TryPlay(AudioPlayDesc.Clip(AudioType.Sound, clip), out _), Is.EqualTo(AudioPlayError.BusDisabled));
+            Assert.That(f.IsPlaying(music), Is.True);
+            f.Audio.Bus(AudioType.Sound).Enabled = true;
+            f.Play(AudioPlayDesc.Clip(AudioType.Sound, clip));
         }
 
         [UnityTest]
@@ -201,9 +202,12 @@ namespace AlicizaX.Audio.Tests
             AudioFixture.Set(emitter, "m_ClipMode", Enum.ToObject(mode, 1));
             AudioFixture.Set(emitter, "m_Loop", false);
             host.SetActive(true);
-            ulong first = emitter.Handle;
+            AudioHandle first = emitter.Handle;
             Assert.That(emitter.IsPlaying, Is.True);
+            var agent = f.Agent(first);
             f.Source(first).Stop();
+            double deadline = Time.realtimeSinceStartupAsDouble + 2;
+            while (AudioSettings.dspTime <= agent.EndDsp && Time.realtimeSinceStartupAsDouble < deadline) yield return null;
             f.Tick();
             Assert.That(emitter.IsPlaying, Is.False);
             emitter.Play();
@@ -216,11 +220,42 @@ namespace AlicizaX.Audio.Tests
         }
 
         [UnityTest]
+        public IEnumerator EmitterRebindsAfterTheServiceIsRecreatedWithoutTouchingNewVoices()
+        {
+            using var f = new AudioFixture();
+            var clip = f.Clip("a");
+            var host = f.Resources.Keep(new GameObject("emitter"));
+            host.SetActive(false);
+            var emitter = host.AddComponent<AudioEmitter>();
+            AudioFixture.Set(emitter, "m_Clip", clip);
+            var mode = typeof(AudioEmitter).GetNestedType("AudioEmitterClipMode", System.Reflection.BindingFlags.NonPublic);
+            AudioFixture.Set(emitter, "m_ClipMode", Enum.ToObject(mode, 1));
+            host.SetActive(true);
+            Assert.That(emitter.IsPlaying, Is.True);
+
+            f.Reinitialize();
+            Assert.That(emitter.IsPlaying, Is.False);
+            // 新服务的句柄表从头分配，这个声源很可能拿到与 Emitter 旧句柄相同的值
+            AudioHandle other = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, clip).Looping());
+            emitter.Play();
+            Assert.That(emitter.IsPlaying, Is.True);
+            Assert.That(f.Agent(emitter.Handle), Is.Not.Null, "plays on the recreated service");
+            Assert.That(emitter.Handle, Is.Not.EqualTo(other));
+            emitter.Stop();
+            Assert.That(f.IsPlaying(other), Is.True, "the old handle never reaches voices of the new service");
+            f.Audio.Stop(other, AudioFade.Immediate);
+            host.SetActive(false);
+            f.Tick(1);
+            f.CheckIdle();
+            yield return null;
+        }
+
+        [UnityTest]
         public IEnumerator ServiceShutdownAfterExternalSourceDestroyReleasesEverySource()
         {
             using var f = new AudioFixture();
             var clip = f.Clip("a");
-            ulong handle = f.Audio.Play(AudioType.Sound, clip, true);
+            AudioHandle handle = f.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
             Object.Destroy(f.Source(handle).gameObject);
             yield return null;
             AppServices.Unregister(f.Audio);

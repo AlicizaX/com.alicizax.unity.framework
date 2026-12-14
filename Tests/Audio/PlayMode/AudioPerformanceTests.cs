@@ -63,10 +63,10 @@ namespace AlicizaX.Audio.Tests
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        ulong handle = f.Audio.Play(AudioType.UISound, "a", true);
-                        if (handle != 0) accepted++;
+                        AudioHandle handle = f.Audio.Play(AudioPlayDesc.Address(AudioType.UISound, "a").Looping());
+                        if (handle.IsValid) accepted++;
                         if (f.Audio.SetVolume(handle, 0.7f)) volumes++;
-                        if (f.Audio.IsPlaying(handle)) playing++;
+                        if (f.IsPlaying(handle)) playing++;
                         if (f.Audio.Stop(handle)) stopped++;
                     }
                 }, sample => { if (count > 100) Assert.That(sample.Bytes, Is.Zero); });
@@ -100,8 +100,8 @@ namespace AlicizaX.Audio.Tests
                     {
                         int index = (i * 7919) & (capacity - 1);
                         if (f.Audio.Preload(names[index], AudioCachePolicy.Ttl)) hits++;
-                        f.Audio.RetainClip(entries[index]);
-                        f.Audio.ReleaseClip(entries[index]);
+                        f.Audio.ClipCache.Retain(entries[index]);
+                        f.Audio.ClipCache.Release(entries[index]);
                     }
                 }, sample => Assert.That(sample.Bytes, Is.Zero));
                 Assert.That(hits, Is.EqualTo(10000));
@@ -115,24 +115,24 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(capacity: 64, voices: 64);
             var clip = f.Clip("a");
-            ulong first = 0;
+            AudioHandle first = default;
             yield return AllocationCapture.Measure("audio-first-request-first-source", 1,
-                () => first = f.Audio.Play(AudioType.Sound, clip, true), sample => Assert.That(sample.Bytes, Is.LessThanOrEqualTo(16384)));
-            Assert.That(first, Is.Not.Zero);
+                () => first = f.Audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping()), sample => Assert.That(sample.Bytes, Is.LessThanOrEqualTo(16384)));
+            Assert.That(first.IsValid, Is.True);
             f.CheckActive(AudioType.Sound, 1, 1);
-            f.Audio.StopAll(false);
+            f.Audio.Master.StopAll();
             int accepted = 0;
             yield return AllocationCapture.Measure("audio-source-growth-63", 64, () =>
             {
-                for (int i = 0; i < 64; i++) if (f.Audio.Play(AudioType.Sound, clip, true) != 0) accepted++;
+                for (int i = 0; i < 64; i++) if (f.Audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping()).IsValid) accepted++;
             }, sample => Assert.That(sample.Bytes, Is.LessThanOrEqualTo(64 * 1024)));
             Assert.That(accepted, Is.EqualTo(64));
             f.CheckActive(AudioType.Sound, 64, 64);
-            f.Audio.StopAll(false);
+            f.Audio.Master.StopAll();
             int stopped = 0;
             yield return AllocationCapture.Measure("audio-reuse-after-demand-growth", 10000, () =>
             {
-                for (int i = 0; i < 10000; i++) if (f.Audio.Stop(f.Audio.Play(AudioType.Sound, clip, true))) stopped++;
+                for (int i = 0; i < 10000; i++) if (f.Audio.Stop(f.Audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping()))) stopped++;
             }, sample => Assert.That(sample.Bytes, Is.Zero));
             Assert.That(stopped, Is.EqualTo(10000));
             f.CheckOwnership();
@@ -145,16 +145,16 @@ namespace AlicizaX.Audio.Tests
             {
                 using var f = new AudioFixture(voices: voices);
                 var clip = f.Clip("a");
-                var old = new ulong[voices];
-                for (int i = 0; i < voices; i++) Assert.That(old[i] = f.Audio.Play(AudioType.Sound, clip, true), Is.Not.Zero);
+                var old = new AudioHandle[voices];
+                for (int i = 0; i < voices; i++) old[i] = f.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
                 f.CheckActive(AudioType.Sound, voices, voices);
                 int accepted = 0;
                 yield return AllocationCapture.Measure("audio-steal-voices-" + voices, 10000, () =>
                 {
-                    for (int i = 0; i < 10000; i++) if (f.Audio.Play(AudioType.Sound, clip, true) != 0) accepted++;
+                    for (int i = 0; i < 10000; i++) if (f.Audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping()).IsValid) accepted++;
                 }, sample => Assert.That(sample.Bytes, Is.Zero));
                 Assert.That(accepted, Is.EqualTo(10000));
-                foreach (ulong handle in old) Assert.That(f.Audio.IsPlaying(handle), Is.False, "Old voice was not stolen.");
+                foreach (AudioHandle handle in old) Assert.That(f.IsPlaying(handle), Is.False, "Old voice was not stolen.");
                 f.CheckActive(AudioType.Sound, voices, voices);
                 yield return AllocationCapture.Measure("audio-tick-voices-" + voices, 100, () =>
                 {
@@ -162,7 +162,7 @@ namespace AlicizaX.Audio.Tests
                 }, sample => Assert.That(sample.Bytes, Is.Zero));
                 f.CheckActive(AudioType.Sound, voices, voices);
                 f.CheckOwnership();
-                f.Audio.StopAll(false);
+                f.Audio.Master.StopAll();
                 f.CheckIdle();
             }
         }

@@ -71,24 +71,24 @@ namespace AlicizaX.Audio.Tests
                     Assert.That(clip.loadType, Is.EqualTo((AudioClipLoadType)mode));
                     ids.Add(UnityObjectId.Get(clip));
                     nativeBytes += Profiler.GetRuntimeMemorySizeLong(clip);
-                    // These objects come from a real bundle and are not added to the fixture's destruction list.
+                    // 这些对象来自真实资源包，不加入夹具的销毁列表
                     f.Loader.Assets.Add(name, clip);
-                    var options = new AudioPlayOptions { CachePolicy = policy };
-                    for (int i = 0; i < 8; i++) Assert.That(f.Audio.Play((AudioType)mode, name, true, 1, options), Is.Not.Zero);
+                    var desc = AudioPlayDesc.Address((AudioType)mode, name).Looping().WithCache(policy);
+                    for (int i = 0; i < 8; i++) f.Play(desc);
                     f.CheckActive((AudioType)mode, 8, 8);
                 }
                 watch.Stop();
                 f.CheckOwnership();
-                f.Audio.StopAll(false);
+                f.Audio.Master.StopAll();
                 if (policy == AudioCachePolicy.Pin)
                 {
                     f.Audio.ClearCache();
-                    Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(3));
+                    Assert.That(f.ClipCount, Is.EqualTo(3));
                     f.Audio.ClearCache(true);
                 }
                 else if (policy == AudioCachePolicy.Ttl)
                 {
-                    for (var entry = f.Debug.FirstClipCacheEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= f.Config.ClipCacheTtl + 1;
+                    for (var entry = f.FirstEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= f.Config.ClipCacheTtl + 1;
                     f.Tick();
                 }
                 Assert.That(f.Loader.LiveHandles, Is.Zero, "Audio must release before the bundle backend is detached.");

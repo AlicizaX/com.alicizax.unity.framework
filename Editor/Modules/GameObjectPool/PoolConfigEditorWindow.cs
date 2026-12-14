@@ -19,7 +19,6 @@ namespace AlicizaX
         private static readonly Color LeftPanelColor = new Color(0.22f, 0.22f, 0.22f, 1f);
         private static readonly Color RightPanelColor = new Color(0.16f, 0.16f, 0.16f, 1f);
         private static readonly Color DescriptionColor = new Color(0.72f, 0.72f, 0.72f, 1f);
-        private static readonly List<string> PolicyOptions = new List<string> { "Fixed", "Burst", "Sticky" };
 
         [SerializeField]
         private PoolConfigScriptableObject _asset;
@@ -538,12 +537,6 @@ namespace AlicizaX
             while (iterator.NextVisible(enterChildren) && !SerializedProperty.EqualContents(iterator, end))
             {
                 SerializedProperty currentProperty = iterator.Copy();
-                if (!ShouldDisplayField(currentProperty.name))
-                {
-                    enterChildren = false;
-                    continue;
-                }
-
                 _detailFieldsContainer.Add(CreateDetailField(currentProperty));
                 enterChildren = false;
             }
@@ -597,17 +590,16 @@ namespace AlicizaX
 
         private VisualElement CreateDetailField(SerializedProperty property)
         {
-            if (TryCreateLocalizedEnumField(property, out VisualElement enumFieldContainer))
+            if (property.name == "idleSeconds")
             {
-                return enumFieldContainer;
+                return CreateIdleSecondsField(property);
             }
 
             VisualElement container = new VisualElement();
             container.style.flexDirection = FlexDirection.Column;
             container.style.marginBottom = 4f;
 
-            string label = property.name == "group" ? "\u5206\u7ec4" : GetFieldLabel(property.name);
-            PropertyField field = new PropertyField(property, label);
+            PropertyField field = new PropertyField(property, GetFieldLabel(property.name));
             if (IsReadOnlyField(property.name))
             {
                 field.SetEnabled(false);
@@ -615,82 +607,87 @@ namespace AlicizaX
 
             field.RegisterCallback<SerializedPropertyChangeEvent>(OnDetailPropertyChanged);
             container.Add(field);
-
-            string description = property.name == "group"
-                ? "\u7528\u4e8e GameObjectPoolManager \u4e0b\u7684\u7a7a\u95f2\u8282\u70b9\u5f52\u7c7b\uff0c\u4e0d\u586b\u6216\u7a7a\u503c\u4f1a\u81ea\u52a8\u56de\u843d\u5230 DefaultGroup\u3002"
-                : GetFieldDescription(property.name);
-            if (!string.IsNullOrWhiteSpace(description))
-            {
-                Label descriptionLabel = new Label(description);
-                descriptionLabel.style.whiteSpace = WhiteSpace.Normal;
-                descriptionLabel.style.fontSize = 11f;
-                descriptionLabel.style.color = DescriptionColor;
-                descriptionLabel.style.marginLeft = 4f;
-                descriptionLabel.style.marginRight = 4f;
-                descriptionLabel.style.marginTop = -2f;
-                descriptionLabel.style.marginBottom = 6f;
-                container.Add(descriptionLabel);
-            }
-
+            AddFieldDescription(container, property.name);
             return container;
         }
 
-        private bool TryCreateLocalizedEnumField(SerializedProperty property, out VisualElement container)
+        // idleSeconds \u7528 Infinity \u8868\u793a"\u6c38\u4e0d\u8d85\u65f6"\uff0c\u63d0\u4f9b\u663e\u5f0f\u5f00\u5173\uff0c\u907f\u514d\u8981\u6c42\u7528\u6237\u624b\u6572 Infinity\u3002
+        private VisualElement CreateIdleSecondsField(SerializedProperty property)
         {
-            List<string> options = GetEnumOptions(property.name);
-            if (options == null)
-            {
-                container = null;
-                return false;
-            }
-
-            container = new VisualElement();
+            VisualElement container = new VisualElement();
             container.style.flexDirection = FlexDirection.Column;
             container.style.marginBottom = 4f;
 
-            int currentIndex = Mathf.Clamp(property.enumValueIndex, 0, options.Count - 1);
-            PopupField<string> popupField = new PopupField<string>(GetFieldLabel(property.name), options, currentIndex);
             string propertyPath = property.propertyPath;
-            popupField.RegisterValueChangedCallback(_ =>
+            bool keepForever = float.IsPositiveInfinity(property.floatValue);
+
+            VisualElement row = new VisualElement();
+            row.style.flexDirection = FlexDirection.Row;
+            row.style.alignItems = Align.Center;
+
+            FloatField secondsField = new FloatField(GetFieldLabel(property.name)) { isDelayed = true };
+            secondsField.style.flexGrow = 1f;
+            secondsField.SetValueWithoutNotify(keepForever ? PoolEntry.DefaultIdleSeconds : property.floatValue);
+            secondsField.SetEnabled(!keepForever);
+
+            Toggle keepForeverToggle = new Toggle("\u6c38\u4e0d\u8d85\u65f6");
+            keepForeverToggle.style.marginLeft = 8f;
+            keepForeverToggle.SetValueWithoutNotify(keepForever);
+
+            secondsField.RegisterValueChangedCallback(evt =>
             {
-                if (_serializedObject == null)
-                {
-                    return;
-                }
-
-                int selectedIndex = options.IndexOf(popupField.value);
-                if (selectedIndex < 0)
-                {
-                    return;
-                }
-
-                _serializedObject.Update();
-                SerializedProperty targetProperty = _serializedObject.FindProperty(propertyPath);
-                if (targetProperty == null || targetProperty.enumValueIndex == selectedIndex)
-                {
-                    return;
-                }
-
-                targetProperty.enumValueIndex = selectedIndex;
-                ApplyDetailPropertyChanges();
+                float seconds = Mathf.Max(0f, evt.newValue);
+                secondsField.SetValueWithoutNotify(seconds);
+                WriteFloat(propertyPath, seconds);
             });
-            container.Add(popupField);
-
-            string description = GetFieldDescription(property.name);
-            if (!string.IsNullOrWhiteSpace(description))
+            keepForeverToggle.RegisterValueChangedCallback(evt =>
             {
-                Label descriptionLabel = new Label(description);
-                descriptionLabel.style.whiteSpace = WhiteSpace.Normal;
-                descriptionLabel.style.fontSize = 11f;
-                descriptionLabel.style.color = DescriptionColor;
-                descriptionLabel.style.marginLeft = 4f;
-                descriptionLabel.style.marginRight = 4f;
-                descriptionLabel.style.marginTop = -2f;
-                descriptionLabel.style.marginBottom = 6f;
-                container.Add(descriptionLabel);
+                secondsField.SetEnabled(!evt.newValue);
+                WriteFloat(propertyPath, evt.newValue ? float.PositiveInfinity : Mathf.Max(0f, secondsField.value));
+            });
+
+            row.Add(secondsField);
+            row.Add(keepForeverToggle);
+            container.Add(row);
+            AddFieldDescription(container, property.name);
+            return container;
+        }
+
+        private void WriteFloat(string propertyPath, float value)
+        {
+            if (_serializedObject == null)
+            {
+                return;
             }
 
-            return true;
+            _serializedObject.Update();
+            SerializedProperty targetProperty = _serializedObject.FindProperty(propertyPath);
+            if (targetProperty == null || targetProperty.floatValue.Equals(value))
+            {
+                return;
+            }
+
+            targetProperty.floatValue = value;
+            ApplyDetailPropertyChanges();
+        }
+
+        private static void AddFieldDescription(VisualElement container, string propertyName)
+        {
+            string description = GetFieldDescription(propertyName);
+            if (string.IsNullOrWhiteSpace(description))
+            {
+                return;
+            }
+
+            Label descriptionLabel = new Label(description);
+            descriptionLabel.style.whiteSpace = WhiteSpace.Normal;
+            descriptionLabel.style.fontSize = 11f;
+            descriptionLabel.style.color = DescriptionColor;
+            descriptionLabel.style.marginLeft = 4f;
+            descriptionLabel.style.marginRight = 4f;
+            descriptionLabel.style.marginTop = -2f;
+            descriptionLabel.style.marginBottom = 6f;
+            container.Add(descriptionLabel);
         }
 
         private void OnDetailPropertyChanged(SerializedPropertyChangeEvent evt)
@@ -765,11 +762,9 @@ namespace AlicizaX
             property.FindPropertyRelative("entryName").stringValue = Utility.Text.Format("对象池规则{0}", index + 1);
             property.FindPropertyRelative("group").stringValue = PoolEntry.DefaultGroup;
             property.FindPropertyRelative("assetPath").stringValue = string.Empty;
-            property.FindPropertyRelative("policy").enumValueIndex = (int)PoolPolicy.Burst;
             property.FindPropertyRelative("minIdle").intValue = 0;
-            property.FindPropertyRelative("softCapacity").intValue = 8;
             property.FindPropertyRelative("hardCapacity").intValue = 16;
-            property.FindPropertyRelative("idleSeconds").floatValue = 15f;
+            property.FindPropertyRelative("idleSeconds").floatValue = PoolEntry.DefaultIdleSeconds;
             property.FindPropertyRelative("unloadPrefab").boolValue = true;
             property.FindPropertyRelative("priority").intValue = index;
         }
@@ -871,32 +866,12 @@ namespace AlicizaX
 
             string group = property.FindPropertyRelative("group").stringValue;
             string pattern = property.FindPropertyRelative("assetPath").stringValue;
-            PoolPolicy policy = (PoolPolicy)property.FindPropertyRelative("policy").enumValueIndex;
             int minIdle = property.FindPropertyRelative("minIdle").intValue;
-            int soft = property.FindPropertyRelative("softCapacity").intValue;
             int hard = property.FindPropertyRelative("hardCapacity").intValue;
+            float idleSeconds = property.FindPropertyRelative("idleSeconds").floatValue;
             string patternLabel = string.IsNullOrWhiteSpace(pattern) ? "<未填路径>" : pattern;
-            return Utility.Text.Format("{0} / {1}  {2}  {3}-{4}-{5}", group, patternLabel, policy, minIdle, soft, hard);
-        }
-
-        private static List<string> GetEnumOptions(string propertyName)
-        {
-            return propertyName switch
-            {
-                "policy" => PolicyOptions,
-                _ => null
-            };
-        }
-
-        private bool ShouldDisplayField(string propertyName)
-        {
-            if (propertyName == "idleSeconds")
-            {
-                SerializedProperty selected = GetSelectedProperty();
-                return selected != null && selected.FindPropertyRelative("policy").enumValueIndex == (int)PoolPolicy.Burst;
-            }
-
-            return true;
+            string idleLabel = float.IsPositiveInfinity(idleSeconds) ? "∞" : Utility.Text.Format("{0}s", idleSeconds);
+            return Utility.Text.Format("{0} / {1}  {2}~{3}  {4}", group, patternLabel, minIdle, hard, idleLabel);
         }
 
         private static bool IsReadOnlyField(string propertyName)
@@ -911,11 +886,9 @@ namespace AlicizaX
                 "entryName" => "规则名称",
                 "group" => "分组",
                 "assetPath" => "资源路径",
-                "policy" => "策略",
                 "minIdle" => "常驻空闲",
-                "softCapacity" => "软容量",
                 "hardCapacity" => "硬顶",
-                "idleSeconds" => "空闲秒数",
+                "idleSeconds" => "空闲超时(秒)",
                 "unloadPrefab" => "空池卸载Prefab",
                 "priority" => "优先级",
                 _ => propertyName
@@ -927,14 +900,12 @@ namespace AlicizaX
             return propertyName switch
             {
                 "entryName" => "调试名。列表和运行时 Inspector 都看这个。",
-                "group" => "空闲实例挂到 [Group] 节点下。空值回落到 DefaultGroup。",
+                "group" => "空闲实例挂到 [Group] 节点下，FlushGroup 按它批量回收。空值回落到 DefaultGroup。",
                 "assetPath" => "YooAsset location 或 glob。* 单级，** 递归，? 单字符。不含通配符则精确匹配。",
-                "policy" => "Fixed：超 soft 立刻剪。Burst：idleSeconds 后剪回。Sticky：只涨，等 Flush / 低内存。",
-                "minIdle" => "维护后至少保留的空闲实例数。",
-                "softCapacity" => "空闲修剪目标上限。Burst / Fixed 超了会剪。",
+                "minIdle" => "始终保留的最少空闲实例数，不受空闲超时影响。",
                 "hardCapacity" => "总实例硬顶（含在场）。到达后 Spawn 返回 null。",
-                "idleSeconds" => "仅 Burst：最老空闲超过该秒数才剪。",
-                "unloadPrefab" => "池被剪空后是否 UnloadAsset Prefab。",
+                "idleSeconds" => "超出常驻空闲的实例空闲这么久后，按归还先后销毁。0 = 下一帧销毁；勾选永不超时 = 只在 Flush / 低内存时回收。",
+                "unloadPrefab" => "池中实例全部销毁后释放 Prefab。释放后的下一次同步 Spawn 会同步加载（调试面板计入 Cold Load）。",
                 "priority" => "由左侧拖拽顺序自动维护，越靠上越先匹配。",
                 _ => string.Empty
             };

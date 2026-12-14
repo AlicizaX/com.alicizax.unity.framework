@@ -158,7 +158,7 @@ namespace AlicizaX.Audio.Tests
             using var session = new ProfilerSession(traceAllocations);
             string marker = "ResourceAudit.Measure." + (++sequence);
             var clock = new Stopwatch();
-            // Compile the measurement delegate without invoking or prewarming the operation.
+            // 只编译测量委托，不调用也不预热被测操作
             RuntimeHelpers.PrepareDelegate(action);
             action.Method.MethodHandle.GetFunctionPointer();
             yield return null;

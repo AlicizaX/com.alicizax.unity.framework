@@ -27,7 +27,7 @@ namespace AlicizaX.Audio.Tests
             var root = new GameObject("audio-benchmark");
             var listener = root.AddComponent<AudioListener>();
             var mixer = Resources.Load<AudioMixer>("AudioMixer");
-            var groups = new AudioGroupConfig[(int)AudioType.Max];
+            var groups = new AudioGroupConfig[AudioTypes.Count];
             for (int i = 0; i < groups.Length; i++)
             {
                 var group = new AudioGroupConfig { AudioType = (AudioType)i };
@@ -47,44 +47,44 @@ namespace AlicizaX.Audio.Tests
                 AppServices.GetOrCreateRegistry().Register<IResourceService>(resources);
                 IAudioService audio = CreateService(groups, listener, root.transform, mixer, config);
                 var tick = (IServiceTickable)audio;
-                var handles = new ulong[Voices];
+                var handles = new AudioHandle[Voices];
 
                 Measure("play-stop-2d-x1000", () =>
                 {
-                    for (int i = 0; i < 1000; i++) audio.Stop(audio.Play(AudioType.Sound, clip, true));
+                    for (int i = 0; i < 1000; i++) audio.Stop(audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping()));
                 });
                 Measure("play-stop-3d-x1000", () =>
                 {
-                    for (int i = 0; i < 1000; i++) audio.Stop(audio.Play3D(AudioType.Sound, clip, new Vector3(i, 0, 0), true));
+                    for (int i = 0; i < 1000; i++) audio.Stop(audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).At(new Vector3(i, 0, 0)).Looping()));
                 });
                 Measure("play-stop-follow-x1000", () =>
                 {
-                    for (int i = 0; i < 1000; i++) audio.Stop(audio.PlayFollow(AudioType.Ambient, clip, targets[i & (Voices - 1)], Vector3.up, true));
+                    for (int i = 0; i < 1000; i++) audio.Stop(audio.Play(AudioPlayDesc.Clip(AudioType.Ambient, clip).Follow(targets[i & (Voices - 1)], Vector3.up).Looping()));
                 });
 
-                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioType.Sound, clip, true);
+                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
                 Measure("steal-full-category-x1000", () =>
                 {
-                    for (int i = 0; i < 1000; i++) audio.Play(AudioType.Sound, clip, true);
+                    for (int i = 0; i < 1000; i++) audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
                 });
-                audio.StopAll(false);
+                audio.Master.StopAll();
 
-                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioType.Sound, clip, true);
+                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioPlayDesc.Clip(AudioType.Sound, clip).Looping());
                 Measure("tick-64-flat-voices-x1000", () =>
                 {
                     for (int i = 0; i < 1000; i++) tick.Tick(0.016f);
                 });
-                audio.StopAll(false);
+                audio.Master.StopAll();
 
-                for (int i = 0; i < Voices; i++) handles[i] = audio.PlayFollow(AudioType.Ambient, clip, targets[i], Vector3.up, true);
+                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioPlayDesc.Clip(AudioType.Ambient, clip).Follow(targets[i], Vector3.up).Looping());
                 Measure("tick-64-follow-voices-x1000", () =>
                 {
                     for (int i = 0; i < 1000; i++) tick.Tick(0.016f);
                 });
-                audio.StopAll(false);
+                audio.Master.StopAll();
 
-                var fading = new AudioPlayOptions { FadeInSeconds = 100000f };
-                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(AudioType.Music, clip, true, 1f, fading);
+                var fading = AudioPlayDesc.Clip(AudioType.Music, clip).Looping().WithFade(100000f);
+                for (int i = 0; i < Voices; i++) handles[i] = audio.Play(fading);
                 Measure("tick-64-fading-voices-x1000", () =>
                 {
                     for (int i = 0; i < 1000; i++) tick.Tick(0.016f);
@@ -94,7 +94,7 @@ namespace AlicizaX.Audio.Tests
                     for (int r = 0; r < 100; r++)
                         for (int i = 0; i < Voices; i++) audio.SetVolume(handles[i], (r & 1) == 0 ? 0.5f : 1f);
                 });
-                audio.StopAll(false);
+                audio.Master.StopAll();
             }
             finally
             {

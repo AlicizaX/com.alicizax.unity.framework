@@ -12,21 +12,24 @@ namespace AlicizaX.GameObjectPool.Tests
     public sealed class PrefabLoadMergeTests : GameObjectPoolFixture
     {
         [UnityTest]
-        public IEnumerator SyncLoadDoesNotJoinInFlightAsyncLoad()
+        public IEnumerator SyncSpawnDuringInFlightAsyncLoadLoadsNowAndReleasesTheDuplicateLease()
         {
             Prefab("fx/hit");
             Catalog(Entry("fx/hit"));
             Loader.CompleteImmediately = false;
             UniTask<GameObject> pending = Service.LoadPrefabAsync("fx/hit");
             Assert.That(PrefabLoading("fx/hit"), Is.True);
-            Assert.That(Service.LoadPrefab("fx/hit"), Is.Null);
-            Assert.That(Service.Spawn("fx/hit"), Is.Null);
-            Assert.That(Loader.LoadCalls, Is.Zero);
+            GameObject instance = MustSpawn("fx/hit");
+            Assert.That(Loader.LoadCalls, Is.EqualTo(1));
+            Assert.That(ColdLoadCount("fx/hit"), Is.EqualTo(1));
             Loader.CompletePending();
             GameObject loaded = null;
             yield return Wait(pending, value => loaded = value);
             Assert.That(loaded, Is.SameAs(Loader.Prefabs["fx/hit"]));
-            Ledger("fx/hit", 0, 0, 0, true);
+            Assert.That(Loader.LeaseCount(loaded), Is.EqualTo(1), "异步结果晚到时必须归还重复的租约。");
+            Assert.That(PrefabLoading("fx/hit"), Is.False);
+            Ledger("fx/hit", 1, 1, 0, true);
+            Service.Despawn(instance);
         }
 
         [UnityTest]
@@ -123,7 +126,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator WarmupCreatesIdleUpToHardCapacityAndYields()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 5, hard: 5));
+            Catalog(Entry("fx/hit", hard: 5));
             yield return Wait(Service.WarmupAsync("fx/hit", 20));
             Ledger("fx/hit", 5, 0, 5, true);
             yield return Wait(Service.WarmupAsync("fx/hit", 2));
@@ -134,13 +137,30 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator WarmupZeroAndNegativeDoNotLoadOrCreateInstances()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 5, hard: 5));
+            Catalog(Entry("fx/hit", hard: 5));
             yield return Wait(Service.WarmupAsync("fx/hit", 0));
             Ledger("fx/hit", 0, 0, 0, false);
             yield return Wait(Service.WarmupAsync("fx/hit", -8));
             Ledger("fx/hit", 0, 0, 0, false);
             Assert.That(Loader.LoadCalls + Loader.AsyncLoadCalls, Is.Zero);
             Assert.That(Loader.LiveLeases, Is.Zero);
+        }
+
+        [UnityTest]
+        public IEnumerator FlushDuringWarmupStopsWarmupInsteadOfInstantiatingAnUnloadedPrefab()
+        {
+            // 回归：Warmup 分帧让出期间被 Flush 清空并卸载 Prefab，恢复后曾对空 Prefab 调用 Instantiate 而抛异常。
+            Prefab("fx/hit", slowAwake: true);
+            Catalog(Entry("fx/hit", hard: 64));
+            UniTask warmup = Service.WarmupAsync("fx/hit", 64);
+            yield return UntilWarming(RuntimePool("fx/hit"), warmup);
+            Service.Flush("fx/hit");
+            Ledger("fx/hit", 0, 0, 0, false);
+            Assert.That(Loader.LiveLeases, Is.Zero);
+            yield return Wait(warmup);
+            yield return null;
+            Ledger("fx/hit", 0, 0, 0, false);
+            Assert.That(LiveCopies<SlowAwakeProbe>(), Is.Zero, "Flush 必须销毁已克隆未收编的实例。");
         }
 
         [UnityTest]

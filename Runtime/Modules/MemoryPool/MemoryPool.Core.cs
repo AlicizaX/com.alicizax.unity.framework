@@ -91,7 +91,8 @@ namespace AlicizaX
         {
             MemoryPoolBudget budget = MemoryPoolRegistry.Budget;
             _peak.Advance(now, _leasedCount, budget.PeakWindowSeconds);
-            _targetFreeCount = Mathf.Clamp(_peak.Peak, budget.RetainFreeCount, budget.SoftFreeCount);
+            // 只需备足"近期峰值 - 当前借出"：借出 + 空闲 = 峰值即可覆盖窗口内出现过的需求，长期借出的对象不应再额外占一份空闲。
+            _targetFreeCount = Mathf.Clamp(_peak.Peak - _leasedCount, budget.RetainFreeCount, budget.SoftFreeCount);
             for (int trimCount = budget.TrimPerTick; trimCount != 0 && _freeCount > _targetFreeCount; trimCount--)
                 EvictOldest();
 

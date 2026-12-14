@@ -16,6 +16,8 @@ using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using YooAsset;
 using Object = UnityEngine.Object;
+// 6.x 起 UnityEngine.SceneManagement 也有 SceneHandle，与运行时 SceneService 一样显式指向 YooAsset
+using SceneHandle = YooAsset.SceneHandle;
 
 namespace AlicizaX.Scene.Tests
 {

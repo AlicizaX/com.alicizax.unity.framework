@@ -12,10 +12,14 @@ namespace AlicizaX.UI.Runtime
         [SerializeField] private bool useUnscaledTime = true;
         [SerializeField] private List<UISequenceClip> openClips = new();
         [SerializeField] private List<UISequenceClip> closeClips = new();
+        [Tooltip("Close plays the open timeline backwards; close clips are ignored. Callback clips are not mirrored.")]
+        [SerializeField] private bool closeReversesOpen;
         private UISequencePlayer _player;
         private int _clipRevision;
 
         internal bool FollowsHolder => bindingMode == UISequenceBindingMode.FollowHolder;
+
+        internal bool CloseReversesOpen => closeReversesOpen;
 
         internal List<UISequenceClip> GetClips(bool opening) => opening ? openClips : closeClips;
 
@@ -39,7 +43,8 @@ namespace AlicizaX.UI.Runtime
         private UniTask Play(bool opening, bool snap)
         {
             _player ??= new UISequencePlayer(this);
-            return _player.Play(GetClips(opening), _clipRevision, opening, snap, useUnscaledTime);
+            bool reversed = !opening && closeReversesOpen;
+            return _player.Play(GetClips(opening || reversed), _clipRevision, opening, reversed, snap, useUnscaledTime);
         }
     }
 }

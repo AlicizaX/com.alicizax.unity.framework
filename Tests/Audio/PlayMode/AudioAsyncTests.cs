@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
 using System.Text.RegularExpressions;
+using System.Threading;
 using AlicizaX.Audio.Runtime;
+using Cysharp.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -12,18 +14,29 @@ namespace AlicizaX.Audio.Tests
     public sealed class AudioAsyncTests : AudioTestBase
     {
         [UnityTest]
-        public IEnumerator ThrowingPreloadCallbackDoesNotSuppressOtherCallbacks()
+        public IEnumerator ThrowingPreloadContinuationDoesNotSuppressOtherWaiters()
         {
             using var f = new AudioFixture();
             f.Clip("a"); f.Loader.CompleteImmediately = false;
             int calls = 0;
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, _ => throw new InvalidOperationException("preload callback failure"));
-            for (int i = 0; i < 32; i++) f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, success => { Assert.That(success, Is.True); calls++; });
-            LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException: preload callback failure"));
+            ThrowAfter(f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl)).Forget();
+            for (int i = 0; i < 32; i++) CountSuccess(f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl)).Forget();
+            LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException: preload continuation failure"));
             f.Loader.Complete("a");
             yield return AudioFixture.Frames();
             Assert.That(calls, Is.EqualTo(32));
             Assert.That(f.Entry("a").CountPending(), Is.Zero);
+
+            async UniTaskVoid ThrowAfter(UniTask<bool> task)
+            {
+                await task;
+                throw new InvalidOperationException("preload continuation failure");
+            }
+
+            async UniTaskVoid CountSuccess(UniTask<bool> task)
+            {
+                if (await task) calls++;
+            }
         }
 
         [UnityTest]
@@ -32,21 +45,31 @@ namespace AlicizaX.Audio.Tests
             using var f = new AudioFixture();
             f.Clip("a"); f.Clip("b"); f.Loader.CompleteImmediately = false;
             int calls = 0;
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, success =>
-            {
-                Assert.That(success, Is.True);
-                f.Audio.ClearCache(true);
-                f.Reinitialize();
-                Assert.That(f.Audio.Preload("b"), Is.True);
-                calls++;
-            });
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, success => { Assert.That(success, Is.True); calls++; });
+            bool reentered = false;
+            ClearAndReinitialize(f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl)).Forget();
+            Count(f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl)).Forget();
             f.Loader.Complete("a");
             yield return AudioFixture.Frames();
             Assert.That(calls, Is.EqualTo(2));
+            Assert.That(reentered, Is.True);
             Assert.That(f.Entry("a"), Is.Null);
             Assert.That(f.Entry("b"), Is.Not.Null);
             f.CheckCache();
+
+            // 续体在完成时同步执行：重入缓存甚至重建服务，都不能影响其余等待者
+            async UniTaskVoid ClearAndReinitialize(UniTask<bool> task)
+            {
+                if (!await task) return;
+                f.Audio.ClearCache(true);
+                f.Reinitialize();
+                reentered = f.Audio.Preload("b");
+                calls++;
+            }
+
+            async UniTaskVoid Count(UniTask<bool> task)
+            {
+                if (await task) calls++;
+            }
         }
 
         [UnityTest]
@@ -54,12 +77,12 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(1);
             f.Clip("a"); f.Loader.ThrowOnLoad = true;
-            bool? completed = null;
             LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException: controlled load failure"));
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Pin, success => completed = success);
+            var task = f.Audio.PreloadAsync("a", AudioCachePolicy.Pin);
             yield return AudioFixture.Frames();
-            Assert.That(completed, Is.False);
-            Assert.That(f.Debug.ClipCacheCount, Is.Zero);
+            Assert.That(task.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(task.GetAwaiter().GetResult(), Is.False);
+            Assert.That(f.ClipCount, Is.Zero);
             f.Loader.ThrowOnLoad = false;
             Assert.That(f.Audio.Preload("a"), Is.True);
         }
@@ -69,8 +92,10 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             f.Clip("a"); f.Loader.CompleteImmediately = false;
-            ulong sound = f.Audio.PlayAsync(AudioType.Sound, "a", true);
-            ulong music = f.Audio.Play(AudioType.Music, "a", true);
+            AudioHandle sound = f.Play(AudioPlayDesc.Address(AudioType.Sound, "a").Looping().LoadAsync());
+            AudioHandle music = f.Play(AudioPlayDesc.Address(AudioType.Music, "a").Looping());
+            Assert.That(f.Audio.GetState(sound), Is.EqualTo(AudioPlaybackState.Loading));
+            Assert.That(f.Audio.GetState(music), Is.EqualTo(AudioPlaybackState.Loading));
             Assert.That(f.Audio.Preload("a"), Is.False);
             Assert.That(f.Audio.Unload("a", true), Is.False);
             f.Audio.ClearCache(true);
@@ -78,6 +103,7 @@ namespace AlicizaX.Audio.Tests
             f.Loader.Complete("a");
             yield return AudioFixture.Frames();
             Assert.That(f.Entry("a").RefCount, Is.EqualTo(2));
+            Assert.That(f.Audio.GetState(sound), Is.EqualTo(AudioPlaybackState.Playing));
             f.Audio.Stop(sound); f.Audio.Stop(music);
             f.CheckIdle();
         }
@@ -87,8 +113,7 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             f.Clip("a"); f.Loader.CompleteImmediately = false;
-            var options = new AudioPlayOptions { Async = true, CachePolicy = AudioCachePolicy.Pin };
-            ulong handle = f.Audio.Play(AudioType.Sound, "a", true, 1, options);
+            AudioHandle handle = f.Play(AudioPlayDesc.Address(AudioType.Sound, "a").Looping().LoadAsync().WithCache(AudioCachePolicy.Pin));
             f.Audio.Stop(handle);
             f.Loader.Complete("a");
             yield return AudioFixture.Frames();
@@ -103,24 +128,19 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture(1);
             f.Clip("a"); f.Loader.CompleteImmediately = false;
-            int oldCalls = 0;
-            bool? oldResult = null;
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Pin, success => { oldResult = success; oldCalls++; });
+            var oldTask = f.Audio.PreloadAsync("a", AudioCachePolicy.Pin);
             var oldRequest = f.Loader.RequestFor("a");
             f.Reinitialize();
-            Assert.That(oldCalls, Is.EqualTo(1));
-            Assert.That(oldResult, Is.False);
-            int newCalls = 0;
-            bool? newResult = null;
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Pin, success => { newResult = success; newCalls++; });
+            Assert.That(oldTask.Status, Is.EqualTo(UniTaskStatus.Succeeded), "Service disposal ends pending preloads.");
+            Assert.That(oldTask.GetAwaiter().GetResult(), Is.False);
+            var newTask = f.Audio.PreloadAsync("a", AudioCachePolicy.Pin);
             var newRequest = f.Loader.RequestFor("a");
             Assert.That(newRequest, Is.SameAs(oldRequest));
             f.Loader.Complete(newRequest);
             yield return AudioFixture.Frames();
-            Assert.That(newCalls, Is.EqualTo(1));
-            Assert.That(newResult, Is.True);
-            Assert.That(oldCalls, Is.EqualTo(1));
-            Assert.That(newCalls, Is.EqualTo(1));
+            Assert.That(newTask.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(newTask.GetAwaiter().GetResult(), Is.True);
+            Assert.That(oldTask.GetAwaiter().GetResult(), Is.False);
             Assert.That(f.Entry("a").IsLoaded, Is.True);
             Assert.That(f.Loader.LiveHandles, Is.EqualTo(1));
         }
@@ -135,15 +155,38 @@ namespace AlicizaX.Audio.Tests
             {
                 for (int i = 0; i < 64; i++)
                 {
-                    ulong handle = f.Audio.PlayAsync(AudioType.Sound, "c" + i, true);
-                    Assert.That(handle, Is.Not.Zero);
-                    f.Audio.Stop(handle, true);
+                    AudioHandle handle = f.Play(AudioPlayDesc.Address(AudioType.Sound, "c" + i).Looping().LoadAsync());
+                    Assert.That(f.Audio.Stop(handle, AudioFade.PlayDefault), Is.True);
+                    Assert.That(f.Audio.GetState(handle), Is.EqualTo(AudioPlaybackState.None), "Loading voices stop immediately.");
                 }
                 yield return AudioFixture.Frames(2);
                 Assert.That(f.Loader.LiveHandles, Is.Zero);
-                Assert.That(f.Debug.ClipCacheCount, Is.Zero);
+                Assert.That(f.ClipCount, Is.Zero);
             }
             f.CheckIdle();
+        }
+
+        [UnityTest]
+        public IEnumerator PreloadCancellationEndsOnlyThatWaitAndKeepsTheSharedLoad()
+        {
+            using var f = new AudioFixture();
+            f.Clip("a"); f.Loader.CompleteImmediately = false;
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, cancellation.Token);
+            var kept = f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl);
+            cancellation.Cancel();
+            Assert.That(cancelled.Status, Is.EqualTo(UniTaskStatus.Canceled));
+            Assert.That(kept.Status, Is.EqualTo(UniTaskStatus.Pending));
+            f.Loader.Complete("a");
+            yield return AudioFixture.Frames();
+            Assert.That(kept.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(kept.GetAwaiter().GetResult(), Is.True);
+            Assert.That(f.Entry("a").IsLoaded, Is.True);
+            Assert.That(f.Entry("a").CountPending(), Is.Zero);
+            var already = f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, cancellation.Token);
+            Assert.That(already.Status, Is.EqualTo(UniTaskStatus.Canceled), "An already cancelled token never starts a wait.");
+            f.Audio.ClearCache(true);
+            Assert.That(f.Loader.LiveHandles, Is.Zero);
         }
     }
 }

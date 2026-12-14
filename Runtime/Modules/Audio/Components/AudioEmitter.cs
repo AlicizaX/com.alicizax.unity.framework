@@ -52,11 +52,11 @@ namespace AlicizaX.Audio.Runtime
 
         private AudioService _audioService;
         private Transform _cachedTransform;
-        private ulong _handle;
+        private AudioHandle _handle;
         private bool _insideTriggerRange;
 
-        public ulong Handle => _handle;
-        public bool IsPlaying => _audioService != null && _audioService.IsPlaying(_handle);
+        public AudioHandle Handle => _handle;
+        public bool IsPlaying => _audioService != null && !_audioService.Disposed && _audioService.GetState(_handle) != AudioPlaybackState.None;
 
         private void Awake()
         {
@@ -81,7 +81,7 @@ namespace AlicizaX.Audio.Runtime
                 return;
             }
 
-            if (_audioService == null && !TryBindService())
+            if (!TryBindService())
             {
                 return;
             }
@@ -128,11 +128,6 @@ namespace AlicizaX.Audio.Runtime
 
         public void Play()
         {
-            if (_audioService == null)
-            {
-                TryBindService();
-            }
-
             StartPlayback();
         }
 
@@ -141,87 +136,51 @@ namespace AlicizaX.Audio.Runtime
             StopPlayback();
         }
 
+        /// <summary>
+        /// 取得可用的服务。缓存的服务已释放（服务被重建）时重新获取，
+        /// 并丢弃旧服务签发的句柄，否则会一直引用旧服务，旧句柄还可能误指新服务里的声源。
+        /// </summary>
         private bool TryBindService()
         {
+            if (_audioService != null && !_audioService.Disposed)
+            {
+                return true;
+            }
+
+            _handle = AudioHandle.None;
             return AppServices.TryGet(out _audioService);
         }
 
         private void StartPlayback()
         {
-            if (_audioService == null || IsPlaying || !HasPlayableAsset())
+            if (!TryBindService() || IsPlaying || !HasPlayableAsset())
             {
                 return;
             }
 
             float maxDistance = m_MaxDistance >= m_MinDistance ? m_MaxDistance : m_MinDistance;
-            AudioSpatialOptions spatial = new AudioSpatialOptions
-            {
-                Override = true,
-                SpatialBlend = m_SpatialBlend,
-                MinDistance = m_MinDistance,
-                MaxDistance = maxDistance,
-                RolloffMode = m_RolloffMode
-            };
-            AudioPlayOptions options = new AudioPlayOptions
-            {
-                Async = m_Async,
-                CachePolicy = m_CachePolicy
-            };
-
-            if (m_FollowSelf)
-            {
-                _handle = m_ClipMode == AudioEmitterClipMode.Clip
-                    ? _audioService.PlayFollow(
-                        m_AudioType,
-                        m_Clip,
-                        _cachedTransform,
-                        m_FollowOffset,
-                        m_Loop,
-                        m_Volume,
-                        spatial,
-                        options)
-                    : _audioService.PlayFollow(
-                        m_AudioType,
-                        m_Address,
-                        _cachedTransform,
-                        m_FollowOffset,
-                        m_Loop,
-                        m_Volume,
-                        spatial,
-                        options);
-            }
-            else
-            {
-                Vector3 position = _cachedTransform != null ? _cachedTransform.position : transform.position;
-
-                _handle = m_ClipMode == AudioEmitterClipMode.Clip
-                    ? _audioService.Play3D(
-                        m_AudioType,
-                        m_Clip,
-                        position,
-                        m_Loop,
-                        m_Volume,
-                        spatial,
-                        options)
-                    : _audioService.Play3D(
-                        m_AudioType,
-                        m_Address,
-                        position,
-                        m_Loop,
-                        m_Volume,
-                        spatial,
-                        options);
-            }
+            AudioPlayDesc desc = m_ClipMode == AudioEmitterClipMode.Clip
+                ? AudioPlayDesc.Clip(m_AudioType, m_Clip)
+                : AudioPlayDesc.Address(m_AudioType, m_Address);
+            desc = m_FollowSelf
+                ? desc.Follow(_cachedTransform, m_FollowOffset)
+                : desc.At(_cachedTransform != null ? _cachedTransform.position : transform.position);
+            desc = desc.Looping(m_Loop)
+                .WithVolume(m_Volume)
+                .WithSpatial(new AudioSpatialOptions(m_SpatialBlend, m_MinDistance, maxDistance, m_RolloffMode))
+                .WithLoadMode(m_Async ? AudioLoadMode.Async : AudioLoadMode.Auto)
+                .WithCache(m_CachePolicy);
+            _handle = _audioService.Play(in desc);
         }
 
         private void StopPlayback()
         {
-            if (_audioService != null)
+            if (_audioService != null && !_audioService.Disposed)
             {
-                _audioService.Stop(_handle, m_StopWithFadeout);
+                _audioService.Stop(_handle, m_StopWithFadeout ? AudioFade.PlayDefault : AudioFade.Immediate);
             }
 
-            _handle = 0UL;
+            _handle = AudioHandle.None;
         }
 
         private void MigrateCachePolicy()

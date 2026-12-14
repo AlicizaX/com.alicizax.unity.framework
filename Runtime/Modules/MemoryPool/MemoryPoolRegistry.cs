@@ -29,7 +29,8 @@ namespace AlicizaX
         }
 
         [Conditional("UNITY_EDITOR")]
-        [Conditional("DEVELOPMENT_BUILD")]
+        [Conditional("UNITY_ASSERTIONS")]
+        [Conditional("UNITY_ENABLE_CHECKS")]
         internal static void AssertMainThread()
         {
             if (Thread.CurrentThread.ManagedThreadId != s_MainThreadId)

@@ -12,6 +12,7 @@ namespace AlicizaX.MemoryPoolTests
         private struct RetainTag { }
         private struct SequentialTag { }
         private struct HardTag { }
+        private struct LongLeaseTag { }
 
         private static void Burst<T>(int count) where T : MemoryObject, new()
         {
@@ -43,6 +44,32 @@ namespace AlicizaX.MemoryPoolTests
             }
 
             Assert.That(Info<FreshItem<DecayTag>>().TargetFreeCount, Is.Zero);
+        }
+
+        [Test]
+        public void LongLivedLeasesDoNotKeepASecondCopyOfFreeObjects()
+        {
+            // 回归：空闲目标曾等于峰值借出数，长期借出时会额外多留一整份空闲对象。
+            Use<FreshItem<LongLeaseTag>>();
+            MemoryPool.SetBudget(new MemoryPoolBudget(0, 128, 512, 64, 8f));
+            var items = new FreshItem<LongLeaseTag>[60];
+            for (int i = 0; i < items.Length; i++) items[i] = MemoryPool.Acquire<FreshItem<LongLeaseTag>>();
+            for (int i = 30; i < items.Length; i++) MemoryPool.Release(items[i]);
+            try
+            {
+                Tick();
+                Assert.That(Info<FreshItem<LongLeaseTag>>().PeakLeasedCount, Is.EqualTo(60));
+                Assert.That(Info<FreshItem<LongLeaseTag>>().TargetFreeCount, Is.EqualTo(30), "窗口内出现过 60 的需求，借出 30 时需要备 30 个空闲。");
+                Assert.That(Info<FreshItem<LongLeaseTag>>().FreeCount, Is.EqualTo(30));
+                for (int i = 0; i < 9; i++) Tick(1f);
+                Assert.That(Info<FreshItem<LongLeaseTag>>().PeakLeasedCount, Is.EqualTo(30));
+                Assert.That(Info<FreshItem<LongLeaseTag>>().TargetFreeCount, Is.Zero, "峰值回落到当前借出数后不再需要空闲对象。");
+                Assert.That(Info<FreshItem<LongLeaseTag>>().FreeCount, Is.Zero);
+            }
+            finally
+            {
+                for (int i = 0; i < 30; i++) MemoryPool.Release(items[i]);
+            }
         }
 
         [Test]

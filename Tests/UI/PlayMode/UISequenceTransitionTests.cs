@@ -237,6 +237,81 @@ namespace AlicizaX.UI.Tests
             }
         }
 
+        [UnityTest]
+        public IEnumerator CloseCanReplayTheOpenTimelineBackwards()
+        {
+            var group = _node.AddComponent<CanvasGroup>();
+            AddReversibleOpen(group, 0.06f);
+            _animation.GetClips(false).Add(Marker(0f, () => Assert.Fail("Close clips must be ignored when reversing.")));
+            SetCloseReversesOpen(true);
+
+            yield return _animation.Open(false).ToCoroutine();
+            Assert.That(group.alpha, Is.EqualTo(1f));
+            Assert.That(_node.transform.localScale, Is.EqualTo(Vector3.one));
+
+            yield return _animation.Close(false).ToCoroutine();
+            Assert.That(group.alpha, Is.EqualTo(0f));
+            Assert.That(_node.transform.localScale.x, Is.EqualTo(0.5f).Within(0.0001f));
+
+            yield return _animation.Open(false).ToCoroutine();
+            Assert.That(group.alpha, Is.EqualTo(1f));
+            Assert.That(_node.transform.localScale, Is.EqualTo(Vector3.one));
+        }
+
+        [UnityTest]
+        public IEnumerator ReversedCloseInterruptingOpenContinuesFromTheCurrentPose()
+        {
+            var group = _node.AddComponent<CanvasGroup>();
+            AddReversibleOpen(group, 1f);
+            SetCloseReversesOpen(true);
+
+            UniTask open = _animation.Open(false);
+            yield return UniTask.WaitUntil(() => group.alpha > 0.05f).Timeout(TimeSpan.FromSeconds(2)).ToCoroutine();
+            float alpha = group.alpha;
+            float scale = _node.transform.localScale.x;
+            Assert.That(alpha, Is.LessThan(1f));
+
+            UniTask close = _animation.Close(false);
+            Assert.That(group.alpha, Is.EqualTo(alpha));
+            Assert.That(_node.transform.localScale.x, Is.EqualTo(scale));
+            yield return open.ToCoroutine();
+            yield return close.ToCoroutine();
+            Assert.That(group.alpha, Is.EqualTo(0f));
+            Assert.That(_node.transform.localScale.x, Is.EqualTo(0.5f).Within(0.0001f));
+        }
+
+        private void AddReversibleOpen(CanvasGroup group, float duration)
+        {
+            _animation.GetClips(true).Add(new UISequenceClip
+            {
+                target = group,
+                duration = duration,
+                ease = UITransitionEase.OutCubic,
+                action = new UISequenceCanvasGroupAlphaAction
+                {
+                    fromMode = UISequenceStartValue.Value,
+                    toMode = UISequenceEndValue.Original,
+                },
+            });
+            _animation.GetClips(true).Add(new UISequenceClip
+            {
+                target = _node.transform,
+                duration = duration,
+                ease = UITransitionEase.OutCubic,
+                action = new UISequenceScaleAction
+                {
+                    fromMode = UISequenceStartValue.Value,
+                    fromValue = new Vector4(0.5f, 0.5f, 0.5f, 0f),
+                    toMode = UISequenceEndValue.Original,
+                },
+            });
+        }
+
+        private void SetCloseReversesOpen(bool value) =>
+            typeof(UISequenceTransition)
+                .GetField("closeReversesOpen", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .SetValue(_animation, value);
+
         private UISequenceClip Scale(float duration, Vector3 to) => new()
         {
             target = _node.transform,

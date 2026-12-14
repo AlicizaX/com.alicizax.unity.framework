@@ -14,7 +14,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator SteadySpawnDespawnHitPathHasNoPerOperationAllocation()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 1, soft: 8, hard: 16));
+            Catalog(Entry("fx/hit", minIdle: 1));
             Service.LoadPrefab("fx/hit");
             GameObject instance = MustSpawn("fx/hit");
             Service.Despawn(instance);
@@ -31,6 +31,16 @@ namespace AlicizaX.GameObjectPool.Tests
                     Service.Despawn(instance);
                 }
             }, sample => Assert.That(sample.Bytes, Is.Zero));
+            PoolKey key = Service.Resolve("fx/hit");
+            var position = new Vector3(1f, 2f, 3f);
+            yield return AllocationCapture.Measure("resolved-key-pose-spawn-despawn", 10000, () =>
+            {
+                for (int i = 0; i < 10000; i++)
+                {
+                    instance = Service.Spawn(key, position, Quaternion.identity);
+                    Service.Despawn(instance);
+                }
+            }, sample => Assert.That(sample.Bytes, Is.Zero));
             Ledger("fx/hit", 1, 0, 1, true);
         }
 
@@ -38,7 +48,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator TickWithNoDueWorkAndCachedCatalogResolveDoNotAllocate()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/**", minIdle: 1, soft: 8, hard: 16));
+            Catalog(Entry("fx/**", minIdle: 1));
             Service.LoadPrefab("fx/hit");
             GameObject instance = MustSpawn("fx/hit");
             Service.Despawn(instance);
@@ -64,7 +74,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public IEnumerator HitPathCostDoesNotDependOnIdleCount()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", PoolPolicy.Sticky, minIdle: 0, soft: 2048, hard: 2048));
+            Catalog(Entry("fx/hit", hard: 2048, idle: Never));
             double smallest = 0;
             foreach (int idle in new[] { 1, 2048 })
             {

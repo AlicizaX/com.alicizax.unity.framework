@@ -268,9 +268,11 @@ MonoBehaviour:
     m_MixerGroup: {fileID: 7235523536312936115, guid: 1af7a1b121ae17541a1967d430cef006, type: 2}
     m_Mute: 0
     m_Volume: 1
-    m_AgentHelperCount: 24
     m_InitialSourceCount: 2
     m_MaxSourceCount: 8
+    m_InitialStreamCount: 0
+    m_MaxStreamCount: 0
+    m_SerializedVersion: 1
     m_ExposedVolumeParameter: SoundVolume
     m_SpatialBlend: 1
     m_DopplerLevel: 1
@@ -292,9 +294,11 @@ MonoBehaviour:
     m_MixerGroup: {fileID: 7185772616558441635, guid: 1af7a1b121ae17541a1967d430cef006, type: 2}
     m_Mute: 0
     m_Volume: 1
-    m_AgentHelperCount: 12
     m_InitialSourceCount: 2
     m_MaxSourceCount: 8
+    m_InitialStreamCount: 0
+    m_MaxStreamCount: 0
+    m_SerializedVersion: 1
     m_ExposedVolumeParameter: UISoundVolume
     m_SpatialBlend: 0
     m_DopplerLevel: 1
@@ -316,9 +320,11 @@ MonoBehaviour:
     m_MixerGroup: {fileID: -4209890294574411305, guid: 1af7a1b121ae17541a1967d430cef006, type: 2}
     m_Mute: 0
     m_Volume: 1
-    m_AgentHelperCount: 2
     m_InitialSourceCount: 2
     m_MaxSourceCount: 8
+    m_InitialStreamCount: 0
+    m_MaxStreamCount: 0
+    m_SerializedVersion: 1
     m_ExposedVolumeParameter: MusicVolume
     m_SpatialBlend: 0
     m_DopplerLevel: 1
@@ -340,9 +346,11 @@ MonoBehaviour:
     m_MixerGroup: {fileID: -3395020342500439107, guid: 1af7a1b121ae17541a1967d430cef006, type: 2}
     m_Mute: 0
     m_Volume: 1
-    m_AgentHelperCount: 6
     m_InitialSourceCount: 2
     m_MaxSourceCount: 8
+    m_InitialStreamCount: 0
+    m_MaxStreamCount: 4
+    m_SerializedVersion: 1
     m_ExposedVolumeParameter: VoiceVolume
     m_SpatialBlend: 1
     m_DopplerLevel: 1
@@ -364,9 +372,11 @@ MonoBehaviour:
     m_MixerGroup: {fileID: -3339031547535134654, guid: 1af7a1b121ae17541a1967d430cef006, type: 2}
     m_Mute: 0
     m_Volume: 1
-    m_AgentHelperCount: 6
     m_InitialSourceCount: 2
     m_MaxSourceCount: 8
+    m_InitialStreamCount: 0
+    m_MaxStreamCount: 0
+    m_SerializedVersion: 1
     m_ExposedVolumeParameter: AmbientVolume
     m_SpatialBlend: 1
     m_DopplerLevel: 1
@@ -388,6 +398,7 @@ MonoBehaviour:
     ClipCacheCapacity: 128
     ClipCacheTtl: 30
     DefaultClipCachePolicy: 2
+    StopMobileOutputWhenSilent: 0
 --- !u!81 &2681275099927180165
 AudioListener:
   m_ObjectHideFlags: 0

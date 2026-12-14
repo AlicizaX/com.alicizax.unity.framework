@@ -9,9 +9,7 @@ namespace AlicizaX
         public readonly string EntryName;
         public readonly string Group;
         public readonly string Pattern;
-        public readonly PoolPolicy Policy;
         public readonly int MinIdle;
-        public readonly int SoftCapacity;
         public readonly int HardCapacity;
         public readonly float IdleSeconds;
         public readonly bool UnloadPrefab;
@@ -25,9 +23,7 @@ namespace AlicizaX
             string entryName,
             string group,
             string pattern,
-            PoolPolicy policy,
             int minIdle,
-            int softCapacity,
             int hardCapacity,
             float idleSeconds,
             bool unloadPrefab,
@@ -38,9 +34,7 @@ namespace AlicizaX
             EntryName = entryName;
             Group = group;
             Pattern = pattern;
-            Policy = policy;
             MinIdle = minIdle;
-            SoftCapacity = softCapacity;
             HardCapacity = hardCapacity;
             IdleSeconds = idleSeconds;
             UnloadPrefab = unloadPrefab;
@@ -55,9 +49,7 @@ namespace AlicizaX
                 entry.entryName,
                 entry.group,
                 entry.assetPath,
-                entry.policy,
                 entry.minIdle,
-                entry.softCapacity,
                 entry.hardCapacity,
                 entry.idleSeconds,
                 entry.unloadPrefab,

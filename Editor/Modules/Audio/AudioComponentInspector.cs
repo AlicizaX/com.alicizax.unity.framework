@@ -32,8 +32,8 @@ namespace AlicizaX.Audio.Editor
         private readonly AudioCategoryDebugInfo _categoryInfo = new AudioCategoryDebugInfo();
         private readonly AudioAgentDebugInfo _agentInfo = new AudioAgentDebugInfo();
         private readonly AudioClipCacheDebugInfo _clipCacheInfo = new AudioClipCacheDebugInfo();
-        private readonly bool[] _groupExpanded = new bool[(int)AudioType.Max];
-        private readonly bool[] _runtimeGroupExpanded = new bool[(int)AudioType.Max];
+        private readonly bool[] _groupExpanded = new bool[AudioTypes.Count];
+        private readonly bool[] _runtimeGroupExpanded = new bool[AudioTypes.Count];
         private readonly List<AlicizaFoldoutCard> _groupCards = new List<AlicizaFoldoutCard>();
 
         private SerializedProperty _audioListener;
@@ -324,6 +324,12 @@ namespace AlicizaX.Audio.Editor
             AlicizaEditorUI.AddPropertyRow(body, "Volume", configProperty.FindPropertyRelative("m_Volume"));
             AlicizaEditorUI.AddPropertyRow(body, "Initial Sources", configProperty.FindPropertyRelative("m_InitialSourceCount"));
             AlicizaEditorUI.AddPropertyRow(body, "Max Sources", configProperty.FindPropertyRelative("m_MaxSourceCount"));
+            AlicizaEditorUI.AddPropertyRow(body, "Initial Streams", configProperty.FindPropertyRelative("m_InitialStreamCount"));
+            AlicizaEditorUI.AddPropertyRow(body, "Max Streams", configProperty.FindPropertyRelative("m_MaxStreamCount"));
+            body.Add(AlicizaEditorUI.CreateHint(
+                "Stream voices play IAudioStream / AudioStreamBuffer (PCM pushed from code). " +
+                "They are a separate pool from clip voices and count towards the platform voice budget. " +
+                "WebGL has no stream support: the value is kept but treated as 0 there."));
             AlicizaEditorUI.AddPropertyRow(body, "Volume Param", configProperty.FindPropertyRelative("m_ExposedVolumeParameter"));
             AlicizaEditorUI.AddPropertyRow(body, "Spatial Blend", configProperty.FindPropertyRelative("m_SpatialBlend"));
             AlicizaEditorUI.AddPropertyRow(body, "Doppler", configProperty.FindPropertyRelative("m_DopplerLevel"));
@@ -373,6 +379,7 @@ namespace AlicizaX.Audio.Editor
             SerializedProperty nameProperty = configProperty.FindPropertyRelative("m_Name");
             SerializedProperty mixerGroupProperty = configProperty.FindPropertyRelative("m_MixerGroup");
             SerializedProperty maxSourceProperty = configProperty.FindPropertyRelative("m_MaxSourceCount");
+            SerializedProperty maxStreamProperty = configProperty.FindPropertyRelative("m_MaxStreamCount");
 
             string title = GetGroupTitle(typeProperty, -1);
             card.Title.text = title;
@@ -384,9 +391,11 @@ namespace AlicizaX.Audio.Editor
                 ? mixerGroupProperty.objectReferenceValue.name
                 : "No Mixer";
             string maxSources = maxSourceProperty != null ? maxSourceProperty.intValue.ToString() : "?";
+            int maxStreams = maxStreamProperty != null ? maxStreamProperty.intValue : 0;
 
             string namePart = groupName == title ? string.Empty : groupName + " | ";
-            card.Meta.text = namePart + "Mixer " + mixerName + " | Max " + maxSources;
+            string streamPart = maxStreams > 0 ? " | Streams " + maxStreams : string.Empty;
+            card.Meta.text = namePart + "Mixer " + mixerName + " | Max " + maxSources + streamPart;
         }
 
         private void SetAllGroupCardsExpanded(bool expanded)
@@ -459,12 +468,12 @@ namespace AlicizaX.Audio.Editor
             SerializedProperty typeProperty = configProperty != null ? configProperty.FindPropertyRelative("AudioType") : null;
             if (typeProperty != null &&
                 typeProperty.enumValueIndex >= 0 &&
-                typeProperty.enumValueIndex < (int)AudioType.Max)
+                typeProperty.enumValueIndex < AudioTypes.Count)
             {
                 return (AudioType)typeProperty.enumValueIndex;
             }
 
-            return (uint)fallbackIndex < (uint)AudioType.Max ? (AudioType)fallbackIndex : AudioType.Sound;
+            return (uint)fallbackIndex < (uint)AudioTypes.Count ? (AudioType)fallbackIndex : AudioType.Sound;
         }
 
         private static string GetGroupTitle(SerializedProperty typeProperty, int index)
@@ -477,7 +486,7 @@ namespace AlicizaX.Audio.Editor
                 return typeProperty.enumDisplayNames[typeProperty.enumValueIndex];
             }
 
-            return (uint)index < (uint)AudioType.Max ? ((AudioType)index).ToString() : "Audio Group";
+            return (uint)index < (uint)AudioTypes.Count ? ((AudioType)index).ToString() : "Audio Group";
         }
 
         private static void ResetGroupConfigValues(SerializedProperty configProperty, AudioType type)
@@ -485,22 +494,22 @@ namespace AlicizaX.Audio.Editor
             switch (type)
             {
                 case AudioType.Sound:
-                    ApplyDefaultGroupConfig(configProperty, type, "Sound", "SoundVolume", 4, 24, 1f, false, 128, 2f, 80f);
+                    ApplyDefaultGroupConfig(configProperty, type, "Sound", "SoundVolume", 4, 24, 0, 1f, false, 128, 2f, 80f);
                     break;
                 case AudioType.UISound:
-                    ApplyDefaultGroupConfig(configProperty, type, "UISound", "UISoundVolume", 2, 12, 0f, false, 128, 1f, 25f);
+                    ApplyDefaultGroupConfig(configProperty, type, "UISound", "UISoundVolume", 2, 12, 0, 0f, false, 128, 1f, 25f);
                     break;
                 case AudioType.Music:
-                    ApplyDefaultGroupConfig(configProperty, type, "Music", "MusicVolume", 1, 2, 0f, false, 32, 1f, 25f);
+                    ApplyDefaultGroupConfig(configProperty, type, "Music", "MusicVolume", 1, 2, 0, 0f, false, 32, 1f, 25f);
                     break;
                 case AudioType.Voice:
-                    ApplyDefaultGroupConfig(configProperty, type, "Voice", "VoiceVolume", 2, 6, 1f, true, 128, 2f, 80f);
+                    ApplyDefaultGroupConfig(configProperty, type, "Voice", "VoiceVolume", 2, 6, AudioGroupConfig.DefaultVoiceStreamCount, 1f, true, 128, 2f, 80f);
                     break;
                 case AudioType.Ambient:
-                    ApplyDefaultGroupConfig(configProperty, type, "Ambient", "AmbientVolume", 2, 6, 1f, true, 128, 2f, 80f);
+                    ApplyDefaultGroupConfig(configProperty, type, "Ambient", "AmbientVolume", 2, 6, 0, 1f, true, 128, 2f, 80f);
                     break;
                 default:
-                    ApplyDefaultGroupConfig(configProperty, AudioType.Sound, "Sound", "SoundVolume", 4, 24, 1f, false, 128, 2f, 80f);
+                    ApplyDefaultGroupConfig(configProperty, AudioType.Sound, "Sound", "SoundVolume", 4, 24, 0, 1f, false, 128, 2f, 80f);
                     break;
             }
         }
@@ -512,6 +521,7 @@ namespace AlicizaX.Audio.Editor
             string exposedParameter,
             int initialSourceCount,
             int maxSourceCount,
+            int maxStreamCount,
             float spatialBlend,
             bool occlusionEnabled,
             int priority,
@@ -524,6 +534,9 @@ namespace AlicizaX.Audio.Editor
             configProperty.FindPropertyRelative("m_Volume").floatValue = 1f;
             configProperty.FindPropertyRelative("m_InitialSourceCount").intValue = initialSourceCount;
             configProperty.FindPropertyRelative("m_MaxSourceCount").intValue = maxSourceCount;
+            configProperty.FindPropertyRelative("m_InitialStreamCount").intValue = 0;
+            configProperty.FindPropertyRelative("m_MaxStreamCount").intValue = maxStreamCount;
+            configProperty.FindPropertyRelative("m_SerializedVersion").intValue = AudioGroupConfig.CurrentVersion;
             configProperty.FindPropertyRelative("m_ExposedVolumeParameter").stringValue = exposedParameter;
             configProperty.FindPropertyRelative("m_SpatialBlend").floatValue = spatialBlend;
             configProperty.FindPropertyRelative("m_DopplerLevel").floatValue = 1f;
@@ -752,12 +765,12 @@ namespace AlicizaX.Audio.Editor
         private bool NeedsGroupConfigRepair()
         {
             serializedObject.Update();
-            if (_audioGroupConfigs == null || !_audioGroupConfigs.isArray || _audioGroupConfigs.arraySize != (int)AudioType.Max)
+            if (_audioGroupConfigs == null || !_audioGroupConfigs.isArray || _audioGroupConfigs.arraySize != AudioTypes.Count)
             {
                 return true;
             }
 
-            bool[] found = new bool[(int)AudioType.Max];
+            bool[] found = new bool[AudioTypes.Count];
             for (int i = 0; i < _audioGroupConfigs.arraySize; i++)
             {
                 SerializedProperty element = _audioGroupConfigs.GetArrayElementAtIndex(i);
@@ -808,7 +821,7 @@ namespace AlicizaX.Audio.Editor
             }
 
             if (!AppServices.TryGet<IAudioService>(out IAudioService audioService) ||
-                audioService is not IAudioDebugService debugService)
+                audioService is not AudioService service)
             {
                 if (_runtimeState != RuntimeStateUnavailable)
                 {
@@ -824,11 +837,11 @@ namespace AlicizaX.Audio.Editor
             _runtimeState = RuntimeStateActive;
             _runtimeRoot.Clear();
 
-            debugService.FillServiceDebugInfo(_serviceInfo);
+            service.FillServiceDebugInfo(_serviceInfo);
             BuildRuntimeServiceSection();
-            BuildRuntimeGroupsSection(debugService);
-            BuildRuntimeAgentsSection(debugService);
-            BuildRuntimeClipCacheSection(debugService);
+            BuildRuntimeGroupsSection(service);
+            BuildRuntimeAgentsSection(service);
+            BuildRuntimeClipCacheSection(service);
         }
 
         private void BuildRuntimeServiceSection()
@@ -847,10 +860,26 @@ namespace AlicizaX.Audio.Editor
                 _serviceInfo.Initialized ? AlicizaValueTone.Success : AlicizaValueTone.Muted);
             AlicizaEditorUI.AddValueRow(
                 section.Body,
-                "Enable",
-                _serviceInfo.Enable.ToString(),
-                _serviceInfo.Enable ? AlicizaValueTone.Success : AlicizaValueTone.Muted);
+                "Muted",
+                _serviceInfo.Muted.ToString(),
+                _serviceInfo.Muted ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
+            AlicizaEditorUI.AddValueRow(
+                section.Body,
+                "Paused",
+                _serviceInfo.Paused.ToString(),
+                _serviceInfo.Paused ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
             AlicizaEditorUI.AddValueRow(section.Body, "Volume", _serviceInfo.Volume.ToString("F3"));
+            AlicizaEditorUI.AddValueRow(section.Body, "Capabilities", _serviceInfo.Capabilities.ToString());
+            AlicizaEditorUI.AddValueRow(
+                section.Body,
+                "Realtime Burst",
+                _serviceInfo.RealtimeBurst.ToString(),
+                _serviceInfo.RealtimeBurst ? AlicizaValueTone.Success : AlicizaValueTone.Muted);
+            AlicizaEditorUI.AddValueRow(
+                section.Body,
+                "Output Suspended",
+                _serviceInfo.OutputSuspended.ToString(),
+                _serviceInfo.OutputSuspended ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
             AddObjectValueRow(section.Body, "Listener", _serviceInfo.Listener);
             AddObjectValueRow(section.Body, "Instance Root", _serviceInfo.InstanceRoot);
             AlicizaEditorUI.AddValueRow(
@@ -882,22 +911,22 @@ namespace AlicizaX.Audio.Editor
                 " | Pin " + _serviceInfo.CachePolicyPinCount);
         }
 
-        private void BuildRuntimeGroupsSection(IAudioDebugService debugService)
+        private void BuildRuntimeGroupsSection(AudioService service)
         {
             AlicizaSection section = AlicizaEditorUI.CreateStaticSection("Runtime Groups");
             _runtimeRoot.Add(section);
-            AddHeaderBadge(section, debugService.CategoryCount.ToString(), AlicizaValueTone.Muted);
+            AddHeaderBadge(section, _serviceInfo.CategoryCount.ToString(), AlicizaValueTone.Muted);
 
-            if (debugService.CategoryCount <= 0)
+            if (_serviceInfo.CategoryCount <= 0)
             {
                 section.Body.Add(AlicizaEditorUI.CreateEmptyState("No audio groups are registered."));
                 return;
             }
 
             bool any = false;
-            for (int i = 0; i < debugService.CategoryCount; i++)
+            for (int i = 0; i < _serviceInfo.CategoryCount; i++)
             {
-                debugService.FillCategoryDebugInfo(i, _categoryInfo);
+                service.FillCategoryDebugInfo(i, _categoryInfo);
 
                 any = true;
                 section.Body.Add(CreateRuntimeGroupCard());
@@ -923,10 +952,15 @@ namespace AlicizaX.Audio.Editor
             }
 
             card.Meta.text = "Active " + _categoryInfo.ActiveCount + "/" + _categoryInfo.Capacity +
-                             " | Free " + _categoryInfo.FreeCount;
+                             " | Free " + _categoryInfo.FreeCount +
+                             (_categoryInfo.StreamCapacity > 0
+                                 ? " | Streams " + _categoryInfo.StreamActiveCount + "/" + _categoryInfo.StreamCapacity
+                                 : string.Empty);
             card.Actions.Add(AlicizaEditorUI.CreateBadge(
-                _categoryInfo.Enabled ? "ON" : "OFF",
-                _categoryInfo.Enabled ? AlicizaValueTone.Success : AlicizaValueTone.Muted));
+                !_categoryInfo.Enabled ? "OFF" : _categoryInfo.Paused ? "PAUSED" : _categoryInfo.Muted ? "MUTED" : "ON",
+                _categoryInfo.Enabled && !_categoryInfo.Paused && !_categoryInfo.Muted
+                    ? AlicizaValueTone.Success
+                    : AlicizaValueTone.Muted));
 
             AlicizaEditorUI.AddValueRow(card.Body, "Volume", _categoryInfo.Volume.ToString("F2"));
             AlicizaEditorUI.AddValueRow(card.Body, "Capacity", _categoryInfo.Capacity.ToString());
@@ -937,10 +971,15 @@ namespace AlicizaX.Audio.Editor
                 _categoryInfo.ActiveCount.ToString(),
                 _categoryInfo.ActiveCount > 0 ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
             AlicizaEditorUI.AddValueRow(card.Body, "Free", _categoryInfo.FreeCount.ToString(), AlicizaValueTone.Muted);
+            AlicizaEditorUI.AddValueRow(
+                card.Body,
+                "Streams",
+                _categoryInfo.StreamActiveCount + " / " + _categoryInfo.StreamCapacity,
+                _categoryInfo.StreamActiveCount > 0 ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
             return card;
         }
 
-        private void BuildRuntimeAgentsSection(IAudioDebugService debugService)
+        private void BuildRuntimeAgentsSection(AudioService service)
         {
             AlicizaSection section = AlicizaEditorUI.CreateStaticSection("Active Agents");
             _runtimeRoot.Add(section);
@@ -950,13 +989,13 @@ namespace AlicizaX.Audio.Editor
                 _serviceInfo.ActiveAgentCount > 0 ? AlicizaValueTone.Warning : AlicizaValueTone.Muted);
 
             int shown = 0;
-            for (int typeIndex = 0; typeIndex < debugService.CategoryCount; typeIndex++)
+            for (int typeIndex = 0; typeIndex < _serviceInfo.CategoryCount; typeIndex++)
             {
-                debugService.FillCategoryDebugInfo(typeIndex, _categoryInfo);
+                service.FillCategoryDebugInfo(typeIndex, _categoryInfo);
 
                 for (int agentIndex = 0; agentIndex < _categoryInfo.Capacity; agentIndex++)
                 {
-                    if (!debugService.FillAgentDebugInfo(typeIndex, agentIndex, _agentInfo) ||
+                    if (!service.FillAgentDebugInfo(typeIndex, agentIndex, _agentInfo) ||
                         _agentInfo.State == AudioAgentRuntimeState.Free)
                     {
                         continue;
@@ -974,7 +1013,7 @@ namespace AlicizaX.Audio.Editor
                     AlicizaEditorUI.AddValueRow(
                         section.Body,
                         _agentInfo.Type + "[" + _agentInfo.Index + "]",
-                        _agentInfo.State +
+                        _agentInfo.Kind + " " + _agentInfo.State + (_agentInfo.Paused ? " (Paused)" : string.Empty) +
                         " | Handle " + _agentInfo.Handle +
                         " | Clip " + clipName +
                         " | Address " + address +
@@ -990,16 +1029,16 @@ namespace AlicizaX.Audio.Editor
             }
         }
 
-        private void BuildRuntimeClipCacheSection(IAudioDebugService debugService)
+        private void BuildRuntimeClipCacheSection(AudioService service)
         {
             AlicizaSection section = AlicizaEditorUI.CreateStaticSection("Clip Cache");
             _runtimeRoot.Add(section);
             AddHeaderBadge(
                 section,
-                debugService.ClipCacheCount + " / " + debugService.ClipCacheCapacity,
+                _serviceInfo.ClipCacheCount + " / " + _serviceInfo.ClipCacheCapacity,
                 AlicizaValueTone.Muted);
 
-            AudioClipCacheEntry entry = debugService.FirstClipCacheEntry;
+            AudioClipCacheEntry entry = service.ClipTable.AllHead;
             if (entry == null)
             {
                 section.Body.Add(AlicizaEditorUI.CreateEmptyState("Clip cache is empty."));
@@ -1009,7 +1048,7 @@ namespace AlicizaX.Audio.Editor
             while (entry != null)
             {
                 AudioClipCacheEntry next = entry.AllNext;
-                debugService.FillClipCacheDebugInfo(entry, _clipCacheInfo);
+                entry.FillDebugInfo(_clipCacheInfo);
                 string address = string.IsNullOrEmpty(_clipCacheInfo.Address) ? "<No Address>" : _clipCacheInfo.Address;
                 AlicizaValueTone tone = _clipCacheInfo.Loading
                     ? AlicizaValueTone.Warning

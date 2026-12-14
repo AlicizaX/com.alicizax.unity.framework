@@ -26,20 +26,19 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
-        public void NormalizeClampsCapacityAndClearsIdleSecondsForNonBurst()
+        public void NormalizeClampsCapacityMinIdleAndIdleSeconds()
         {
-            var fixedEntry = GameObjectPoolFixture.Entry("fx/a", PoolPolicy.Fixed, minIdle: -3, soft: 0, hard: 2, idle: 9f);
-            Assert.That(fixedEntry.minIdle, Is.EqualTo(0));
-            Assert.That(fixedEntry.softCapacity, Is.EqualTo(1));
-            Assert.That(fixedEntry.hardCapacity, Is.EqualTo(2));
-            Assert.That(fixedEntry.idleSeconds, Is.Zero);
-            var sticky = GameObjectPoolFixture.Entry("fx/b", PoolPolicy.Sticky, minIdle: 20, soft: 4, hard: 3, idle: 4f);
-            Assert.That(sticky.softCapacity, Is.EqualTo(4));
-            Assert.That(sticky.hardCapacity, Is.EqualTo(4));
-            Assert.That(sticky.minIdle, Is.EqualTo(4));
-            Assert.That(sticky.idleSeconds, Is.Zero);
-            var burst = GameObjectPoolFixture.Entry("fx/c", PoolPolicy.Burst, idle: -1f);
-            Assert.That(burst.idleSeconds, Is.Zero);
+            var clamped = GameObjectPoolFixture.Entry("fx/a", minIdle: -3, hard: 0, idle: -1f);
+            Assert.That(clamped.minIdle, Is.EqualTo(0));
+            Assert.That(clamped.hardCapacity, Is.EqualTo(1));
+            Assert.That(clamped.idleSeconds, Is.Zero);
+            var overMin = GameObjectPoolFixture.Entry("fx/b", minIdle: 20, hard: 3, idle: 4f);
+            Assert.That(overMin.hardCapacity, Is.EqualTo(3));
+            Assert.That(overMin.minIdle, Is.EqualTo(3));
+            Assert.That(overMin.idleSeconds, Is.EqualTo(4f));
+            Assert.That(GameObjectPoolFixture.Entry("fx/c", idle: float.NaN).idleSeconds, Is.Zero);
+            var never = GameObjectPoolFixture.Entry("fx/d", idle: GameObjectPoolFixture.Never);
+            Assert.That(never.idleSeconds, Is.EqualTo(float.PositiveInfinity));
         }
 
         [Test]
@@ -79,8 +78,8 @@ namespace AlicizaX.GameObjectPool.Tests
         {
             var catalog = PoolCompiledCatalog.Build(new[]
             {
-                GameObjectPoolFixture.Entry("fx/hit", PoolPolicy.Fixed, name: "exact", priority: 0),
-                GameObjectPoolFixture.Entry("fx/*", PoolPolicy.Burst, name: "glob", priority: 10)
+                GameObjectPoolFixture.Entry("fx/hit", name: "exact", priority: 0),
+                GameObjectPoolFixture.Entry("fx/*", name: "glob", priority: 10)
             });
             int exact = catalog.Resolve("fx/hit");
             Assert.That(catalog.GetRule(exact).EntryName, Is.EqualTo("exact"));
@@ -97,12 +96,12 @@ namespace AlicizaX.GameObjectPool.Tests
         {
             var catalog = PoolCompiledCatalog.Build(new[]
             {
-                GameObjectPoolFixture.Entry("fx/hit", PoolPolicy.Burst, name: "low", priority: 1, group: "A"),
-                GameObjectPoolFixture.Entry("fx/hit", PoolPolicy.Fixed, name: "high", priority: 5, group: "B")
+                GameObjectPoolFixture.Entry("fx/hit", hard: 4, name: "low", priority: 1, group: "A"),
+                GameObjectPoolFixture.Entry("fx/hit", hard: 8, name: "high", priority: 5, group: "B")
             });
             int index = catalog.Resolve("fx/hit");
             Assert.That(catalog.GetRule(index).EntryName, Is.EqualTo("high"));
-            Assert.That(catalog.GetRule(index).Policy, Is.EqualTo(PoolPolicy.Fixed));
+            Assert.That(catalog.GetRule(index).HardCapacity, Is.EqualTo(8));
         }
 
         [Test]
@@ -110,12 +109,12 @@ namespace AlicizaX.GameObjectPool.Tests
         {
             var catalog = PoolCompiledCatalog.Build(new[]
             {
-                GameObjectPoolFixture.Entry("fx/hit", PoolPolicy.Burst, name: "first", priority: 3, group: "G"),
-                GameObjectPoolFixture.Entry("fx/hit", PoolPolicy.Fixed, name: "second", priority: 3, group: "G")
+                GameObjectPoolFixture.Entry("fx/hit", hard: 4, name: "first", priority: 3, group: "G"),
+                GameObjectPoolFixture.Entry("fx/hit", hard: 8, name: "second", priority: 3, group: "G")
             });
             int index = catalog.Resolve("fx/hit");
             Assert.That(catalog.GetRule(index).EntryName, Is.EqualTo("first"));
-            Assert.That(catalog.GetRule(index).Policy, Is.EqualTo(PoolPolicy.Burst));
+            Assert.That(catalog.GetRule(index).HardCapacity, Is.EqualTo(4));
         }
 
         [Test]
@@ -123,8 +122,8 @@ namespace AlicizaX.GameObjectPool.Tests
         {
             var catalog = PoolCompiledCatalog.Build(new[]
             {
-                GameObjectPoolFixture.Entry("fx/*", PoolPolicy.Burst, name: "short", priority: 1, group: "Z"),
-                GameObjectPoolFixture.Entry("fx/ui/*", PoolPolicy.Burst, name: "long", priority: 1, group: "A")
+                GameObjectPoolFixture.Entry("fx/*", name: "short", priority: 1, group: "Z"),
+                GameObjectPoolFixture.Entry("fx/ui/*", name: "long", priority: 1, group: "A")
             });
             Assert.That(catalog.GetRule(catalog.Resolve("fx/ui/a")).EntryName, Is.EqualTo("long"));
             Assert.That(catalog.GetRule(catalog.Resolve("fx/a")).EntryName, Is.EqualTo("short"));

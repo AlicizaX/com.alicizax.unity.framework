@@ -31,7 +31,7 @@ namespace AlicizaX.GameObjectPool.Tests
             _resources.Keep(config);
             config.entries = new List<PoolEntry>
             {
-                GameObjectPoolFixture.Entry("fx/hit", minIdle: 0, soft: 4, hard: 4)
+                GameObjectPoolFixture.Entry("fx/hit", hard: 4)
             };
             _resources.Loader.Assets["pool-config"] = config;
             _resources.Text("not-a-config");

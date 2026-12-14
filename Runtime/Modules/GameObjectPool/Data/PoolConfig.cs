@@ -3,30 +3,36 @@ using UnityEngine;
 
 namespace AlicizaX
 {
+    /// <summary>
+    /// 对象池规则。回收策略只有一种：优先复用最近归还的实例，超出 <see cref="minIdle"/> 的空闲实例
+    /// 在空闲 <see cref="idleSeconds"/> 秒后按归还先后销毁。
+    /// </summary>
     [Serializable]
     public sealed class PoolEntry
     {
         public const string DefaultGroup = "DefaultGroup";
         public const string DefaultEntryName = "PoolRule";
+        public const float DefaultIdleSeconds = 15f;
 
         public string entryName = DefaultEntryName;
         public string group = DefaultGroup;
         public string assetPath = string.Empty;
-        public PoolPolicy policy = PoolPolicy.Burst;
 
+        [Tooltip("始终保留的最少空闲实例数，不受空闲超时影响。")]
         [Min(0)]
         public int minIdle;
 
-        [Min(1)]
-        public int softCapacity = 8;
-
+        [Tooltip("实例总数上限（含在场实例）。达到后 Spawn 返回 null。")]
         [Min(1)]
         public int hardCapacity = 16;
 
+        [Tooltip("超出 minIdle 的空闲实例空闲多少秒后销毁。0 = 下一帧销毁；Infinity = 永不因超时销毁，只在 Flush / 低内存时回收。")]
         [Min(0f)]
-        public float idleSeconds = 15f;
+        public float idleSeconds = DefaultIdleSeconds;
 
+        [Tooltip("池中实例全部销毁后是否释放 Prefab 资源。释放后的下一次同步 Spawn 会同步加载。")]
         public bool unloadPrefab = true;
+
         public int priority;
 
         public void Normalize()
@@ -34,20 +40,9 @@ namespace AlicizaX
             entryName = string.IsNullOrWhiteSpace(entryName) ? DefaultEntryName : entryName.Trim();
             group = string.IsNullOrWhiteSpace(group) ? DefaultGroup : group.Trim();
             assetPath = NormalizeLocation(assetPath);
-            if (!Enum.IsDefined(typeof(PoolPolicy), policy))
-            {
-                policy = PoolPolicy.Burst;
-            }
-
-            minIdle = Mathf.Max(0, minIdle);
-            softCapacity = Mathf.Max(1, softCapacity);
-            hardCapacity = Mathf.Max(softCapacity, hardCapacity);
-            if (minIdle > hardCapacity)
-            {
-                minIdle = hardCapacity;
-            }
-
-            idleSeconds = policy == PoolPolicy.Burst ? Mathf.Max(0f, idleSeconds) : 0f;
+            hardCapacity = Mathf.Max(1, hardCapacity);
+            minIdle = Mathf.Clamp(minIdle, 0, hardCapacity);
+            idleSeconds = float.IsNaN(idleSeconds) || idleSeconds < 0f ? 0f : idleSeconds;
         }
 
         public static int CompareByPriority(PoolEntry left, PoolEntry right)

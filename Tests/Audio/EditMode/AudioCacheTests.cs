@@ -18,8 +18,62 @@ namespace AlicizaX.Audio.Tests
             using var f = new AudioFixture();
             f.Clip("clip");
             Assert.That(f.Audio.Preload("clip", policy), Is.True);
-            Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(retained));
+            Assert.That(f.ClipCount, Is.EqualTo(retained));
             f.Audio.ClearCache(true);
+            Assert.That(f.Loader.LiveHandles, Is.Zero);
+        }
+
+        [Test]
+        public void NewEntriesTakeTheirFirstUseTimeFromTheInjectedPlatform()
+        {
+            using var f = new AudioFixture(initialize: false);
+            f.Platform = new ManualAudioPlatform { Realtime = 123456f };
+            f.Reinitialize();
+            f.Clip("a");
+            f.Loader.CompleteImmediately = false;
+            // 播放路径只在创建条目时记一次时间，加载完成、声源释放前不会再更新
+            AudioHandle handle = f.Play(AudioPlayDesc.Address(AudioType.Sound, "a").LoadAsync());
+            Assert.That(f.Entry("a").LastUseTime, Is.EqualTo(123456f));
+            f.Loader.Complete("a");
+            f.Tick();
+            f.Audio.Stop(handle, AudioFade.Immediate);
+            f.Audio.ClearCache(true);
+            Assert.That(f.Loader.LiveHandles, Is.Zero);
+        }
+
+        [Test]
+        public void CacheHitsUseTheFrameClockWithoutReadingThePlatformClock()
+        {
+            var platform = new ManualAudioPlatform();
+            using var f = new AudioFixture(initialize: false);
+            f.Platform = platform;
+            f.Reinitialize();
+            f.Clip("a");
+            Assert.That(f.Audio.Preload("a"), Is.True);
+            AudioClipCacheEntry entry = f.Entry("a");
+            f.Tick();
+            float frame = platform.Realtime;
+
+            // 帧内平台时钟继续走，缓存仍记本帧开头的时间；命中、引用、释放都不读平台时钟
+            platform.Realtime += 5f;
+            int reads = platform.RealtimeReads;
+            for (int i = 0; i < 100; i++)
+            {
+                Assert.That(f.Audio.Preload("a"), Is.True);
+                f.Audio.ClipCache.Retain(entry);
+                f.Audio.ClipCache.Release(entry);
+            }
+
+            Assert.That(platform.RealtimeReads, Is.EqualTo(reads));
+            Assert.That(entry.LastUseTime, Is.EqualTo(frame));
+            f.CheckOwnership();
+
+            // 下一帧推进时钟后，过期仍按 TTL 计算
+            platform.Realtime = frame + f.Config.ClipCacheTtl - 1f;
+            f.Tick();
+            Assert.That(f.ClipCount, Is.EqualTo(1));
+            f.Tick(2f);
+            Assert.That(f.ClipCount, Is.Zero);
             Assert.That(f.Loader.LiveHandles, Is.Zero);
         }
 
@@ -47,7 +101,7 @@ namespace AlicizaX.Audio.Tests
             Assert.That(f.Audio.Preload("new"), Is.False);
             Assert.That(f.Loader.Loads, Is.EqualTo(1));
             f.Audio.ClearCache();
-            Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(1));
+            Assert.That(f.ClipCount, Is.EqualTo(1));
             Assert.That(f.Audio.Unload("pin"), Is.True);
             Assert.That(f.Loader.LiveHandles, Is.Zero);
         }
@@ -76,26 +130,27 @@ namespace AlicizaX.Audio.Tests
             f.Clip("a");
             f.Loader.ThrowOnLoad = true;
             Assert.Throws<InvalidOperationException>(() => f.Audio.Preload("a"));
-            Assert.That(f.Debug.ClipCacheCount, Is.Zero);
+            Assert.That(f.ClipCount, Is.Zero);
             f.Loader.ThrowOnLoad = false;
             Assert.That(f.Audio.Preload("a"), Is.True);
         }
 
         [Test]
-        public void SyncPlayLoaderExceptionReturnsZeroAndReleasesTheVoice()
+        public void SyncPlayLoaderExceptionReportsLoadFailedAndReleasesTheVoice()
         {
             using var f = new AudioFixture(1);
             f.Clip("a");
             f.Loader.ThrowOnLoad = true;
             LogAssert.Expect(LogType.Exception, new Regex("InvalidOperationException: controlled load failure"));
-            Assert.That(f.Audio.Play(AudioType.Sound, "a"), Is.Zero);
-            Assert.That(f.Debug.ClipCacheCount, Is.Zero);
+            Assert.That(f.TryPlay(AudioPlayDesc.Address(AudioType.Sound, "a"), out AudioHandle failed), Is.EqualTo(AudioPlayError.LoadFailed));
+            Assert.That(failed, Is.EqualTo(AudioHandle.None));
+            Assert.That(f.ClipCount, Is.Zero);
             f.CheckActive(AudioType.Sound, 0);
             f.CheckOwnership();
             f.Loader.ThrowOnLoad = false;
-            ulong handle = f.Audio.Play(AudioType.Sound, "a");
-            Assert.That(handle, Is.Not.Zero);
-            Assert.That(f.Audio.IsPlaying(handle), Is.True);
+            AudioHandle handle = f.Audio.Play(AudioType.Sound, "a");
+            Assert.That(handle.IsValid, Is.True);
+            Assert.That(f.IsPlaying(handle), Is.True);
             f.CheckActive(AudioType.Sound, 1);
             f.CheckOwnership();
         }
@@ -106,9 +161,9 @@ namespace AlicizaX.Audio.Tests
         {
             using var f = new AudioFixture();
             Assert.That(f.Audio.Preload(address), Is.False);
-            bool? result = null;
-            f.Audio.PreloadAsync(address, AudioCachePolicy.Pin, value => result = value);
-            Assert.That(result, Is.False);
+            var task = f.Audio.PreloadAsync(address, AudioCachePolicy.Pin);
+            Assert.That(task.Status, Is.EqualTo(Cysharp.Threading.Tasks.UniTaskStatus.Succeeded));
+            Assert.That(task.GetAwaiter().GetResult(), Is.False);
             Assert.That(f.Audio.Unload(address), Is.False);
             Assert.That(f.Loader.Loads, Is.Zero);
         }
@@ -147,7 +202,7 @@ namespace AlicizaX.Audio.Tests
             f.Clip("low-memory");
             Assert.That(f.Audio.Preload("low-memory", AudioCachePolicy.Ttl), Is.True);
             AudioFixture.Call(f.Audio, "OnLowMemory");
-            Assert.That(f.Debug.ClipCacheCount, Is.Zero);
+            Assert.That(f.ClipCount, Is.Zero);
             Assert.That(f.Loader.LiveHandles, Is.EqualTo(1));
             f.Resources.Service.UnloadUnusedAssets(true);
             Assert.That(f.Loader.LiveHandles, Is.Zero);

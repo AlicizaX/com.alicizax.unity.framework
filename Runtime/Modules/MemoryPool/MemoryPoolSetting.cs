@@ -11,7 +11,7 @@ namespace AlicizaX
         [SerializeField]
         private int m_RetainFreeCount;
 
-        [Tooltip("空闲对象软上限。超过近期峰值需求的空闲对象会逐帧淘汰。")]
+        [Tooltip("空闲对象软上限。空闲数超过（近期峰值借出 - 当前借出）的部分会逐帧淘汰。")]
         [SerializeField]
         private int m_SoftFreeCount = 128;
 

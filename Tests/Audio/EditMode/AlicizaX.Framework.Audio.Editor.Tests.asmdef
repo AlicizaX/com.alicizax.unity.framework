@@ -1,7 +1,12 @@
 {
     "name": "AlicizaX.Framework.Audio.Editor.Tests",
-    "references": ["AlicizaX.Framework.Runtime", "AlicizaX.Framework.Audio.Tests", "AlicizaX.Framework.Resources.Tests", "UniTask.Runtime", "YooAsset"],
+    "references": ["AlicizaX.Framework.Runtime", "AlicizaX.Framework.Audio.Tests", "AlicizaX.Framework.Resources.Tests", "UniTask.Runtime", "YooAsset", "Unity.Burst"],
     "includePlatforms": ["Editor"],
+    "allowUnsafeCode": true,
     "optionalUnityReferences": ["TestAssemblies"],
-    "autoReferenced": false
+    "autoReferenced": false,
+    "versionDefines": [
+        { "name": "Unity", "expression": "6000.6", "define": "ALICIZAX_BURST_BUILTIN" },
+        { "name": "com.unity.burst", "expression": "1.8.0", "define": "ALICIZAX_BURST" }
+    ]
 }

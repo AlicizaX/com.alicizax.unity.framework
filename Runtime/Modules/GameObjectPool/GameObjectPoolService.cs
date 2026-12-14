@@ -18,6 +18,9 @@ namespace AlicizaX
 
         private static readonly Comparison<GameObjectPoolSnapshot> SnapshotComparer = CompareSnapshot;
 
+        // 全局递增，保证不同服务实例、不同目录版本之间的 PoolKey 永不误命中；0 留给未解析的键。
+        private static int s_CatalogVersionSeed;
+
         private readonly IPrefabLoader _loader;
         private readonly Transform _containerRoot;
         private readonly List<GameObjectPoolSnapshot> _debugSnapshots = new List<GameObjectPoolSnapshot>(16);
@@ -31,9 +34,11 @@ namespace AlicizaX
         private PoolCompiledCatalog _catalog = PoolCompiledCatalog.Empty();
         private Transform[] _groupRoots = new Transform[4];
         private int _groupRootCount;
+        private Transform _warmupStagingRoot;
         private MaintenanceNode[] _maintenanceHeap = new MaintenanceNode[8];
         private int[] _duePools = new int[8];
         private int _maintenanceCount;
+        private int _catalogVersion = ++s_CatalogVersionSeed;
         private bool _enabled;
 
         public GameObjectPoolService(Transform transform)
@@ -70,69 +75,75 @@ namespace AlicizaX
             _enabled = _maintenanceCount > 0;
         }
 
-        public GameObject Spawn(string location, Transform parent = null)
+        public PoolKey Resolve(string location)
         {
             RuntimeGameObjectPool pool = ResolvePool(location);
+            return pool == null
+                ? new PoolKey(location, -1, 0)
+                : new PoolKey(location, pool.PoolIndex, _catalogVersion);
+        }
+
+        public GameObject Spawn(PoolKey key, Transform parent = null)
+        {
+            RuntimeGameObjectPool pool = GetPool(in key);
             return pool == null ? null : pool.Spawn(parent);
         }
 
-        public T Spawn<T>(string location, Transform parent = null) where T : Component
+        public GameObject Spawn(PoolKey key, Vector3 position, Quaternion rotation, Transform parent = null)
         {
-            GameObject instance = Spawn(location, parent);
-            if (instance == null)
-            {
-                return null;
-            }
-
-            T component = instance.GetComponent<T>();
-            if (component == null)
-            {
-                Despawn(instance);
-                return null;
-            }
-
-            return component;
+            RuntimeGameObjectPool pool = GetPool(in key);
+            return pool == null ? null : pool.Spawn(position, rotation, parent);
         }
 
-        public async UniTask<GameObject> SpawnAsync(string location, Transform parent = null, CancellationToken cancellationToken = default)
+        public T Spawn<T>(PoolKey key, Transform parent = null) where T : Component
         {
-            RuntimeGameObjectPool pool = ResolvePool(location);
+            return ComponentOrDespawn<T>(Spawn(key, parent));
+        }
+
+        public T Spawn<T>(PoolKey key, Vector3 position, Quaternion rotation, Transform parent = null) where T : Component
+        {
+            return ComponentOrDespawn<T>(Spawn(key, position, rotation, parent));
+        }
+
+        public async UniTask<GameObject> SpawnAsync(PoolKey key, Transform parent = null, CancellationToken cancellationToken = default)
+        {
+            RuntimeGameObjectPool pool = GetPool(in key);
             return pool == null ? null : await pool.SpawnAsync(parent, cancellationToken);
         }
 
-        public async UniTask<T> SpawnAsync<T>(string location, Transform parent = null, CancellationToken cancellationToken = default) where T : Component
+        public async UniTask<GameObject> SpawnAsync(PoolKey key, Vector3 position, Quaternion rotation, Transform parent = null,
+            CancellationToken cancellationToken = default)
         {
-            GameObject instance = await SpawnAsync(location, parent, cancellationToken);
-            if (instance == null)
-            {
-                return null;
-            }
-
-            T component = instance.GetComponent<T>();
-            if (component == null)
-            {
-                Despawn(instance);
-                return null;
-            }
-
-            return component;
+            RuntimeGameObjectPool pool = GetPool(in key);
+            return pool == null ? null : await pool.SpawnAsync(position, rotation, parent, cancellationToken);
         }
 
-        public GameObject LoadPrefab(string location)
+        public async UniTask<T> SpawnAsync<T>(PoolKey key, Transform parent = null, CancellationToken cancellationToken = default) where T : Component
         {
-            RuntimeGameObjectPool pool = ResolvePool(location);
+            return ComponentOrDespawn<T>(await SpawnAsync(key, parent, cancellationToken));
+        }
+
+        public async UniTask<T> SpawnAsync<T>(PoolKey key, Vector3 position, Quaternion rotation, Transform parent = null,
+            CancellationToken cancellationToken = default) where T : Component
+        {
+            return ComponentOrDespawn<T>(await SpawnAsync(key, position, rotation, parent, cancellationToken));
+        }
+
+        public GameObject LoadPrefab(PoolKey key)
+        {
+            RuntimeGameObjectPool pool = GetPool(in key);
             return pool == null ? null : pool.LoadPrefab();
         }
 
-        public async UniTask<GameObject> LoadPrefabAsync(string location, CancellationToken cancellationToken = default)
+        public async UniTask<GameObject> LoadPrefabAsync(PoolKey key, CancellationToken cancellationToken = default)
         {
-            RuntimeGameObjectPool pool = ResolvePool(location);
+            RuntimeGameObjectPool pool = GetPool(in key);
             return pool == null ? null : await pool.LoadPrefabAsync(cancellationToken);
         }
 
-        public async UniTask WarmupAsync(string location, int count, CancellationToken cancellationToken = default)
+        public async UniTask WarmupAsync(PoolKey key, int count, CancellationToken cancellationToken = default)
         {
-            RuntimeGameObjectPool pool = ResolvePool(location);
+            RuntimeGameObjectPool pool = GetPool(in key);
             if (pool != null)
             {
                 await pool.WarmupAsync(count, cancellationToken);
@@ -154,10 +165,14 @@ namespace AlicizaX
             handle.Despawn();
         }
 
-        public void Flush(string location)
+        public void Flush(PoolKey key)
         {
-            RuntimeGameObjectPool pool = FindPool(location);
-            pool?.Flush();
+            (KeyedPool(in key) ?? FindPool(key.Location))?.Flush();
+        }
+
+        void IGameObjectPoolDebugService.Flush(string location)
+        {
+            Flush(location);
         }
 
         public void FlushGroup(string group)
@@ -293,6 +308,33 @@ namespace AlicizaX
             _enabled = true;
         }
 
+        private RuntimeGameObjectPool GetPool(in PoolKey key)
+        {
+            return KeyedPool(in key) ?? ResolvePool(key.Location);
+        }
+
+        // 键由当前目录解析时直接按下标取池；来自旧目录、别的服务或字符串隐式转换的键返回 null，由调用方按路径查找。
+        private RuntimeGameObjectPool KeyedPool(in PoolKey key)
+        {
+            return key.CatalogVersion == _catalogVersion ? _pools[key.PoolIndex] : null;
+        }
+
+        private T ComponentOrDespawn<T>(GameObject instance) where T : Component
+        {
+            if (instance == null)
+            {
+                return null;
+            }
+
+            if (instance.TryGetComponent(out T component))
+            {
+                return component;
+            }
+
+            Despawn(instance);
+            return null;
+        }
+
         private RuntimeGameObjectPool ResolvePool(string location)
         {
             if (location == null)
@@ -349,6 +391,26 @@ namespace AlicizaX
             return poolIndex;
         }
 
+        /// <summary>
+        /// 预热异步实例化的落点。节点保持未激活：新实例在这里不执行 Awake/OnEnable、不参与渲染，
+        /// 直到被所属池收编时挂到池节点下。名字用圆括号，避免与 "[分组]" 节点重名。
+        /// </summary>
+        internal Transform WarmupStagingRoot
+        {
+            get
+            {
+                if (_warmupStagingRoot == null)
+                {
+                    var staging = new GameObject("(Warmup Staging)");
+                    staging.SetActive(false);
+                    _warmupStagingRoot = staging.transform;
+                    _warmupStagingRoot.SetParent(_containerRoot, false);
+                }
+
+                return _warmupStagingRoot;
+            }
+        }
+
         private Transform GetOrCreateGroupRoot(string group)
         {
             string groupName = string.IsNullOrWhiteSpace(group) ? PoolEntry.DefaultGroup : group.Trim();
@@ -384,10 +446,17 @@ namespace AlicizaX
             }
 
             _poolCount = 0;
+            _catalogVersion = ++s_CatalogVersionSeed;
             _poolByLocation.Clear();
             _poolByRequestedLocation.Clear();
             _unregisteredWarned.Clear();
             ClearGroupRoots();
+            if (_warmupStagingRoot != null)
+            {
+                _warmupStagingRoot.gameObject.SafeDestroySelf();
+                _warmupStagingRoot = null;
+            }
+
             ReleaseDebugSnapshots();
         }
 
@@ -410,7 +479,7 @@ namespace AlicizaX
 
         private void WarnUnregistered(string location)
         {
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || ENABLE_PROFILER || UNITY_INCLUDE_INSTRUMENTATION
             if (_unregisteredWarned.Add(location))
             {
                 Log.Error(ZString.Format("[GameObjectPool] Location is not in PoolConfig: {0}", location));
@@ -420,11 +489,7 @@ namespace AlicizaX
 
         private void OnLowMemory()
         {
-            float now = Time.unscaledTime;
-            for (int i = 0; i < _poolCount; i++)
-            {
-                _pools[i].ExecuteMaintenance(now, true);
-            }
+            FlushAll();
         }
 
         private void ProcessDueMaintenance(float now)
@@ -449,7 +514,7 @@ namespace AlicizaX
 
             for (int i = 0; i < dueCount; i++)
             {
-                _pools[_duePools[i]].ExecuteMaintenance(now, false);
+                _pools[_duePools[i]].ExecuteMaintenance(now);
             }
         }
 

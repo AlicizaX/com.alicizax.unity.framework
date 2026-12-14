@@ -4,13 +4,6 @@ using UnityEngine;
 
 namespace AlicizaX
 {
-    public enum PoolPolicy : byte
-    {
-        Fixed = 0,
-        Burst = 1,
-        Sticky = 2
-    }
-
     public readonly struct PoolSpawnContext
     {
         public readonly string Location;
@@ -27,11 +20,23 @@ namespace AlicizaX
         }
     }
 
+    /// <summary>
+    /// 实例（含子节点）上实现此接口的组件会收到池的生命周期回调。回收时池会对实例 SetActive(false)。
+    /// </summary>
     public interface IGameObjectPoolable
     {
         void OnSpawn(in PoolSpawnContext context);
         void OnDespawn();
         void OnPooledDestroy();
+    }
+
+    /// <summary>
+    /// 显式接管回收后的可见性：挂在实例根节点上时，池在 Despawn 时不再调用 SetActive(false)，
+    /// 由该组件在 OnDespawn 中自行决定何时隐藏（例如淡出结束后）。下次 Spawn 时池仍会保证实例处于激活状态。
+    /// 只有根节点上的实现生效。
+    /// </summary>
+    public interface IGameObjectPoolVisibilityOwner : IGameObjectPoolable
+    {
     }
 
     public readonly struct GameObjectPoolSummarySnapshot
@@ -86,11 +91,9 @@ namespace AlicizaX
         public string entryName;
         public string group;
         public string location;
-        public PoolPolicy policy;
         public int minIdle;
-        public int retainTarget;
-        public int softCapacity;
         public int hardCapacity;
+        public float idleSeconds;
         public bool unloadPrefab;
         public int totalCount;
         public int activeCount;
@@ -103,6 +106,7 @@ namespace AlicizaX
         public int missCount;
         public int expandCount;
         public int destroyCount;
+        public int coldLoadCount;
         public int peakActive;
         internal readonly List<GameObjectPoolInstanceSnapshot> instances = new List<GameObjectPoolInstanceSnapshot>();
 
@@ -118,11 +122,9 @@ namespace AlicizaX
             entryName = null;
             group = null;
             location = null;
-            policy = default;
             minIdle = 0;
-            retainTarget = 0;
-            softCapacity = 0;
             hardCapacity = 0;
+            idleSeconds = 0f;
             unloadPrefab = false;
             totalCount = 0;
             activeCount = 0;
@@ -135,6 +137,7 @@ namespace AlicizaX
             missCount = 0;
             expandCount = 0;
             destroyCount = 0;
+            coldLoadCount = 0;
             peakActive = 0;
             ClearInstances();
         }

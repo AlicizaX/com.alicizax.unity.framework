@@ -7,6 +7,11 @@ using UnityEngine;
 
 namespace AlicizaX
 {
+    /// <summary>
+    /// 单个 location 的实例池。
+    /// 复用：优先取最近归还的实例（空闲链表尾部）。
+    /// 回收：超出 minIdle 的空闲实例在空闲 idleSeconds 后从最早归还的一端销毁，每次维护最多销毁 <see cref="TrimPerTick"/> 个。
+    /// </summary>
     internal sealed class RuntimeGameObjectPool
     {
         private enum SlotState : byte
@@ -31,9 +36,17 @@ namespace AlicizaX
         }
 
         private const int InitialSlotCapacity = 8;
-        private const int WarmupCreateBatch = 8;
+        // 预热收编（挂回池节点 + Awake/OnEnable + 停用 + 登记）每帧的主线程预算。
         private const float WarmupFrameBudgetSeconds = 0.001f;
+        // 单个异步实例化操作的规模，按 Prefab 组件数折算成实例数。Unity 在操作完成那一帧一次性集成整个操作，
+        // 操作越大那一帧越重；而每次提交都要在主线程快照一遍源对象，操作越小提交开销占比越高。
+        // 1024 个组件实例在编辑器里集成约 0.7ms；上限防止极简 Prefab 一次克隆过多。
+        private const int WarmupComponentsPerOperation = 1024;
+        private const int WarmupMaxInstancesPerOperation = 64;
+        internal const int TrimPerTick = 16;
         private static readonly Comparison<GameObjectPoolInstanceSnapshot> InstanceComparer = CompareInstanceSnapshot;
+        private static readonly List<IGameObjectPoolable> s_PoolableBuffer = new List<IGameObjectPoolable>(8);
+        private static readonly List<Component> s_ComponentBuffer = new List<Component>(32);
 
         private readonly GameObjectPoolService _service;
         private readonly IPrefabLoader _loader;
@@ -41,11 +54,17 @@ namespace AlicizaX
         private readonly int _poolIndex;
         private readonly string _location;
         private readonly Transform _root;
-        private readonly List<IGameObjectPoolable> _poolableBuffer = new List<IGameObjectPoolable>(8);
         private GameObject _prefab;
+        private bool _prefabIsRect;
+        // 不带位姿 Spawn 时还原的 Prefab 根位姿；RectTransform 根记录的是 anchoredPosition3D。
+        private Vector3 _prefabPosition;
+        private Quaternion _prefabRotation = Quaternion.identity;
+        private Vector3 _prefabScale = Vector3.one;
         private UniTaskCompletionSource<GameObject> _prefabLoadCompletionSource;
         private bool _isShuttingDown;
         private int _loadVersion;
+        // 进行中的预热；Flush/Shutdown 置空并丢弃它，预热循环据此得知自己已被作废。
+        private WarmupPipeline _warmup;
         private Slot[] _slots = new Slot[InitialSlotCapacity];
         private int[] _freeSlots = new int[InitialSlotCapacity];
         private int _freeSlotCount;
@@ -55,13 +74,13 @@ namespace AlicizaX
         private int _activeCount;
         private int _inactiveCount;
         private int _totalCount;
-        private int _retainTarget;
         private int _spawnCount;
         private int _despawnCount;
         private int _hitCount;
         private int _missCount;
         private int _expandCount;
         private int _destroyCount;
+        private int _coldLoadCount;
         private int _peakActive;
 
         internal int MaintenanceHeapIndex = -1;
@@ -88,91 +107,40 @@ namespace AlicizaX
             _location = location;
             _loader = loader;
             _root = inactiveRoot;
-            _retainTarget = PoolPolicyPlanner.Plan(in rule, 0, false).RetainTarget;
         }
 
         internal int PoolIndex => _poolIndex;
 
+        /// <summary>按 Prefab 根节点自身的本地位姿（UI 为 anchoredPosition）挂到 parent 下，等价于 Instantiate(prefab, parent)。</summary>
         public GameObject Spawn(Transform parent)
         {
-            if (_prefab == null)
-            {
-                return null;
-            }
+            return SpawnCore(parent, false, default, default);
+        }
 
-            _spawnCount++;
-            int slotIndex = _inactiveTail;
-            if (slotIndex >= 0)
-            {
-                RemoveFromInactive(slotIndex);
-                _hitCount++;
-            }
-            else
-            {
-                _missCount++;
-                slotIndex = CreateTrackedInstance();
-                if (slotIndex < 0)
-                {
-                    return null;
-                }
-            }
-
-            ref Slot slot = ref _slots[slotIndex];
-            slot.state = SlotState.Active;
-            GameObject instance = slot.instance;
-            Transform transform = slot.transform;
-            IGameObjectPoolable[] poolables = slot.poolables;
-            if (++_activeCount > _peakActive)
-            {
-                _peakActive = _activeCount;
-            }
-
-            transform.SetParent(parent, false);
-            if (!instance.activeSelf)
-            {
-                instance.SetActive(true);
-            }
-
-            var context = new PoolSpawnContext(_location, _rule.Group, parent, (uint)Time.frameCount);
-            try
-            {
-                for (int i = 0; i < poolables.Length; i++)
-                {
-                    poolables[i].OnSpawn(in context);
-                }
-            }
-            catch
-            {
-                if (_slots[slotIndex].state == SlotState.Active && ReferenceEquals(_slots[slotIndex].instance, instance))
-                {
-                    _activeCount--;
-                    float now = Time.unscaledTime;
-                    ParkInactive(slotIndex, now);
-                    instance.SetActive(false);
-                    AdvanceMaintenance(now);
-                }
-
-                throw;
-            }
-
-            return instance;
+        /// <summary>以世界坐标位姿挂到 parent 下，等价于 Instantiate(prefab, position, rotation, parent)。</summary>
+        public GameObject Spawn(Vector3 position, Quaternion rotation, Transform parent)
+        {
+            return SpawnCore(parent, true, position, rotation);
         }
 
         public async UniTask<GameObject> SpawnAsync(Transform parent, CancellationToken cancellationToken)
         {
-            if (await LoadPrefabAsync(cancellationToken) == null)
-            {
-                return null;
-            }
-
-            return Spawn(parent);
+            return await LoadPrefabAsync(cancellationToken) == null ? null : SpawnCore(parent, false, default, default);
         }
 
+        public async UniTask<GameObject> SpawnAsync(Vector3 position, Quaternion rotation, Transform parent, CancellationToken cancellationToken)
+        {
+            return await LoadPrefabAsync(cancellationToken) == null ? null : SpawnCore(parent, true, position, rotation);
+        }
+
+        /// <summary>
+        /// 同步取得 Prefab。异步加载在途时同样直接同步加载，异步结果回来后会归还重复的租约。
+        /// </summary>
         public GameObject LoadPrefab()
         {
-            if (_prefab == null && _prefabLoadCompletionSource == null)
+            if (_prefab == null)
             {
-                _prefab = _loader.LoadPrefab(_location);
+                AdoptPrefab(_loader.LoadPrefab(_location));
             }
 
             return _prefab;
@@ -205,6 +173,15 @@ namespace AlicizaX
             return _prefab;
         }
 
+        /// <summary>
+        /// 预热到至少 count 个空闲实例。
+        /// <para>
+        /// 克隆交给 InstantiateAsync 在工作线程完成，结果先落在未激活的暂存节点（不执行 Awake、不渲染），
+        /// 再按每帧 <see cref="WarmupFrameBudgetSeconds"/> 的预算挂到池节点：Awake/OnEnable 仍在预热期间执行，随后立即停用。
+        /// 异步操作按 Prefab 组件数切块、一次只在途一块（见 <see cref="WarmupPipeline"/>），每帧至多集成一块。
+        /// </para>
+        /// 同一池的预热串行执行；Flush 作废进行中的预热；取消令牌只保留已收编的实例。
+        /// </summary>
         public async UniTask WarmupAsync(int count, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -220,33 +197,85 @@ namespace AlicizaX
                 return;
             }
 
-            int createdThisFrame = 0;
-            float frameStart = Time.realtimeSinceStartup;
+            // 等上一次预热结束，再按最新的空闲数计算缺口。
+            while (_warmup != null)
+            {
+                await UniTask.Yield(PlayerLoopTiming.Update, cancellationToken);
+                ThrowIfReloaded(loadVersion);
+            }
+
+            int batch = Mathf.Min(target - _inactiveCount, _rule.HardCapacity - _totalCount);
+            if (batch <= 0 || _prefab == null)
+            {
+                return;
+            }
+
+            var pipeline = new WarmupPipeline(batch, WarmupInstancesPerOperation());
+            _warmup = pipeline;
             try
             {
-                while (_inactiveCount < target && _totalCount < _rule.HardCapacity)
+                Transform staging = _service.WarmupStagingRoot;
+                float frameStart = Time.realtimeSinceStartup;
+                while (true)
                 {
-                    ParkInactive(CreateTrackedInstance(), Time.unscaledTime);
-                    createdThisFrame++;
-                    if (createdThisFrame >= WarmupCreateBatch || Time.realtimeSinceStartup - frameStart >= WarmupFrameBudgetSeconds)
+                    ThrowIfReloaded(loadVersion);
+                    // 被 Flush 作废，或预热期间 Spawn 扩容占满了容量：剩余部分在 finally / Flush 中丢弃。
+                    if (!ReferenceEquals(_warmup, pipeline) || _totalCount >= _rule.HardCapacity)
                     {
-                        await UniTask.Yield(PlayerLoopTiming.Update, cancellationToken);
-                        if (_isShuttingDown || loadVersion != _loadVersion)
+                        return;
+                    }
+
+                    pipeline.Submit(_prefab, staging);
+                    if (pipeline.TryTake(out GameObject instance))
+                    {
+                        if (instance != null)
                         {
-                            throw new OperationCanceledException();
+                            // 挂到激活的池节点下：Awake/OnEnable 在此执行，与同步实例化的时机一致。
+                            instance.transform.SetParent(_root, false);
+                            ParkInactive(TrackInstance(instance), Time.unscaledTime);
                         }
 
-                        createdThisFrame = 0;
-                        frameStart = Time.realtimeSinceStartup;
+                        if (Time.realtimeSinceStartup - frameStart < WarmupFrameBudgetSeconds)
+                        {
+                            continue;
+                        }
                     }
+                    else if (pipeline.IsDrained)
+                    {
+                        return;
+                    }
+
+                    await UniTask.Yield(PlayerLoopTiming.Update, cancellationToken);
+                    frameStart = Time.realtimeSinceStartup;
                 }
             }
             finally
             {
-                if (!_isShuttingDown && loadVersion == _loadVersion)
+                if (ReferenceEquals(_warmup, pipeline))
                 {
+                    _warmup = null;
+                    pipeline.Discard();
                     AdvanceMaintenance(Time.unscaledTime);
                 }
+            }
+        }
+
+        private int WarmupInstancesPerOperation()
+        {
+            _prefab.GetComponentsInChildren(true, s_ComponentBuffer);
+            int components = s_ComponentBuffer.Count;
+            s_ComponentBuffer.Clear();
+            return Mathf.Clamp(WarmupComponentsPerOperation / Mathf.Max(1, components), 1, WarmupMaxInstancesPerOperation);
+        }
+
+        /// <summary>作废进行中的预热：取消在途的异步实例化，销毁已克隆但未收编的实例。</summary>
+        private void AbandonWarmup()
+        {
+            WarmupPipeline pipeline = _warmup;
+            if (pipeline != null)
+            {
+                _warmup = null;
+                pipeline.Discard();
             }
         }
 
@@ -295,7 +324,7 @@ namespace AlicizaX
             FreeSlot(slotIndex);
             _totalCount--;
             _destroyCount++;
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || ENABLE_PROFILER || UNITY_INCLUDE_INSTRUMENTATION
             Log.Warning(ZString.Format(
                 "[GameObjectPool] Pooled object destroyed outside pool. Rule:{0}, Location:{1}",
                 _rule.EntryName,
@@ -305,27 +334,29 @@ namespace AlicizaX
             RescheduleMaintenance(Time.unscaledTime);
         }
 
-        public void ExecuteMaintenance(float now, bool lowMemory)
+        /// <summary>到期维护：销毁已超时的空闲实例（受每次预算限制），池空时释放 Prefab。</summary>
+        public void ExecuteMaintenance(float now)
         {
-            PoolRecyclePlan plan = PoolPolicyPlanner.Plan(in _rule, _inactiveCount, lowMemory);
-            _retainTarget = plan.RetainTarget;
-            for (int budget = plan.TrimBudget; budget > 0 && ShouldTrimHead(now, in plan); budget--)
+            for (int budget = TrimPerTick; budget > 0 && IsHeadExpired(now); budget--)
             {
                 DestroyTrackedInstance(_inactiveHead);
             }
 
-            if (_prefab != null && _totalCount == 0 && plan.UnloadPrefab)
-            {
-                _loader.UnloadPrefab(_prefab);
-                _prefab = null;
-            }
-
+            ReleasePrefabIfEmpty();
             RescheduleMaintenance(now);
         }
 
+        /// <summary>同步回收：立即销毁超出 minIdle 的全部空闲实例，不受超时与预算限制，池空时释放 Prefab。</summary>
         public void Flush()
         {
-            ExecuteMaintenance(Time.unscaledTime, true);
+            AbandonWarmup();
+            while (_inactiveCount > _rule.MinIdle)
+            {
+                DestroyTrackedInstance(_inactiveHead);
+            }
+
+            ReleasePrefabIfEmpty();
+            RescheduleMaintenance(Time.unscaledTime);
         }
 
         public void Shutdown()
@@ -335,6 +366,8 @@ namespace AlicizaX
             _prefabLoadCompletionSource?.TrySetCanceled();
             _prefabLoadCompletionSource = null;
             _service.ScheduleMaintenance(this, float.MaxValue);
+            // 先停掉异步实例化，再释放 Prefab：不能让进行中的克隆引用已释放的资源。
+            AbandonWarmup();
 
             for (int i = 0; i < _slotCount; i++)
             {
@@ -373,11 +406,9 @@ namespace AlicizaX
             snapshot.entryName = _rule.EntryName;
             snapshot.group = _rule.Group;
             snapshot.location = _location;
-            snapshot.policy = _rule.Policy;
             snapshot.minIdle = _rule.MinIdle;
-            snapshot.retainTarget = _retainTarget;
-            snapshot.softCapacity = _rule.SoftCapacity;
             snapshot.hardCapacity = _rule.HardCapacity;
+            snapshot.idleSeconds = _rule.IdleSeconds;
             snapshot.unloadPrefab = _rule.UnloadPrefab;
             snapshot.totalCount = _totalCount;
             snapshot.activeCount = _activeCount;
@@ -390,6 +421,7 @@ namespace AlicizaX
             snapshot.missCount = _missCount;
             snapshot.expandCount = _expandCount;
             snapshot.destroyCount = _destroyCount;
+            snapshot.coldLoadCount = _coldLoadCount;
             snapshot.peakActive = _peakActive;
             if (includeInstances)
             {
@@ -402,6 +434,134 @@ namespace AlicizaX
         public void FillInstances(GameObjectPoolSnapshot snapshot)
         {
             FillInstances(snapshot, Time.unscaledTime);
+        }
+
+        private GameObject SpawnCore(Transform parent, bool worldPose, Vector3 position, Quaternion rotation)
+        {
+            if (_prefab == null && !TryColdLoad())
+            {
+                return null;
+            }
+
+            _spawnCount++;
+            int slotIndex = _inactiveTail;
+            if (slotIndex >= 0)
+            {
+                RemoveFromInactive(slotIndex);
+                _hitCount++;
+            }
+            else
+            {
+                _missCount++;
+                slotIndex = CreateTrackedInstance();
+                if (slotIndex < 0)
+                {
+                    return null;
+                }
+            }
+
+            ref Slot slot = ref _slots[slotIndex];
+            slot.state = SlotState.Active;
+            GameObject instance = slot.instance;
+            Transform transform = slot.transform;
+            IGameObjectPoolable[] poolables = slot.poolables;
+            if (++_activeCount > _peakActive)
+            {
+                _peakActive = _activeCount;
+            }
+
+            // 先摆好父节点与位姿再激活：OnEnable、粒子 playOnAwake、拖尾都只会看到目标位置。
+            transform.SetParent(parent, false);
+            if (worldPose)
+            {
+                transform.SetPositionAndRotation(position, rotation);
+            }
+            else if (_prefabIsRect)
+            {
+                // UI 的位置相对锚点：还原 anchoredPosition 才与 Instantiate 一致，写 localPosition 会在非居中锚点下错位。
+                var rect = (RectTransform)transform;
+                rect.anchoredPosition3D = _prefabPosition;
+                rect.localRotation = _prefabRotation;
+            }
+            else
+            {
+                transform.SetLocalPositionAndRotation(_prefabPosition, _prefabRotation);
+            }
+
+            transform.localScale = _prefabScale;
+            if (!instance.activeSelf)
+            {
+                instance.SetActive(true);
+            }
+
+            var context = new PoolSpawnContext(_location, _rule.Group, parent, (uint)Time.frameCount);
+            try
+            {
+                for (int i = 0; i < poolables.Length; i++)
+                {
+                    poolables[i].OnSpawn(in context);
+                }
+            }
+            catch
+            {
+                if (_slots[slotIndex].state == SlotState.Active && ReferenceEquals(_slots[slotIndex].instance, instance))
+                {
+                    _activeCount--;
+                    float now = Time.unscaledTime;
+                    ParkInactive(slotIndex, now);
+                    instance.SetActive(false);
+                    AdvanceMaintenance(now);
+                }
+
+                throw;
+            }
+
+            return instance;
+        }
+
+        /// <summary>同步 Spawn 遇到未加载的 Prefab 时同步加载，而不是返回 null。计入 ColdLoad 供调试面板提示预加载。</summary>
+        private bool TryColdLoad()
+        {
+            if (LoadPrefab() == null)
+            {
+                return false;
+            }
+
+            _coldLoadCount++;
+            return true;
+        }
+
+        private void AdoptPrefab(GameObject prefab)
+        {
+            _prefab = prefab;
+            if (prefab == null)
+            {
+                return;
+            }
+
+            Transform transform = prefab.transform;
+            _prefabIsRect = transform is RectTransform;
+            _prefabPosition = _prefabIsRect ? ((RectTransform)transform).anchoredPosition3D : transform.localPosition;
+            _prefabRotation = transform.localRotation;
+            _prefabScale = transform.localScale;
+        }
+
+        private void ReleasePrefabIfEmpty()
+        {
+            // 预热的异步实例化仍在克隆这个 Prefab 时不能释放（Flush 会先作废预热）。
+            if (_prefab != null && _totalCount == 0 && _rule.UnloadPrefab && _warmup == null)
+            {
+                _loader.UnloadPrefab(_prefab);
+                _prefab = null;
+            }
+        }
+
+        private void ThrowIfReloaded(int loadVersion)
+        {
+            if (_isShuttingDown || loadVersion != _loadVersion)
+            {
+                throw new OperationCanceledException();
+            }
         }
 
         private void ParkInactive(int slotIndex, float now)
@@ -418,7 +578,7 @@ namespace AlicizaX
         {
             if (_totalCount >= _rule.HardCapacity)
             {
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || ENABLE_PROFILER || UNITY_INCLUDE_INSTRUMENTATION
                 Log.Warning(ZString.Format(
                     "[GameObjectPool] HardCapacity reached. Rule:{0}, Location:{1}, Hard:{2}",
                     _rule.EntryName,
@@ -428,7 +588,12 @@ namespace AlicizaX
                 return -1;
             }
 
-            GameObject instance = UnityEngine.Object.Instantiate(_prefab, _root, false);
+            return TrackInstance(UnityEngine.Object.Instantiate(_prefab, _root, false));
+        }
+
+        /// <summary>登记一个刚挂到池节点下的新实例：停用、挂句柄、收集回调组件。返回的槽位处于 Inactive，由调用方决定入空闲链表或直接借出。</summary>
+        private int TrackInstance(GameObject instance)
+        {
 #if UNITY_EDITOR
             instance.name = ZString.Format("{0}[Pool]", _prefab.name);
 #endif
@@ -452,7 +617,7 @@ namespace AlicizaX
             slot.prevInactive = -1;
             slot.nextInactive = -1;
             slot.state = SlotState.Inactive;
-            slot.ownsVisibility = instance.TryGetComponent(out IGameObjectPoolable _);
+            slot.ownsVisibility = instance.TryGetComponent(out IGameObjectPoolVisibilityOwner _);
             handle.Bind(this, slotIndex);
             _totalCount++;
             _expandCount++;
@@ -473,43 +638,26 @@ namespace AlicizaX
             instance.SafeDestroySelf();
         }
 
-        private bool ShouldTrimHead(float now, in PoolRecyclePlan plan)
+        private bool IsHeadExpired(float now)
         {
-            if (_inactiveCount <= plan.RetainTarget)
-            {
-                return false;
-            }
-
-            if (plan.ForceTrim || _rule.Policy == PoolPolicy.Fixed || _totalCount > _rule.SoftCapacity)
-            {
-                return true;
-            }
-
-            return now >= IdleDeadline(_inactiveHead);
+            return _inactiveCount > _rule.MinIdle && now >= IdleDeadline(_inactiveHead);
         }
 
         private float IdleDeadline(int slotIndex)
         {
-            return (float)(_slots[slotIndex].lastReleaseTime + _rule.IdleSeconds);
+            return _slots[slotIndex].lastReleaseTime + _rule.IdleSeconds;
         }
 
         private float ComputeMaintenanceDueTime(float now)
         {
-            if (_rule.Policy == PoolPolicy.Sticky)
+            if (_inactiveCount > _rule.MinIdle)
             {
-                return float.MaxValue;
-            }
-
-            if (_inactiveCount > _retainTarget)
-            {
-                return _rule.Policy == PoolPolicy.Fixed || _totalCount > _rule.SoftCapacity
-                    ? now
-                    : IdleDeadline(_inactiveHead);
+                return IdleDeadline(_inactiveHead);
             }
 
             if (_prefab != null && _totalCount == 0 && _rule.UnloadPrefab)
             {
-                return _rule.Policy == PoolPolicy.Burst ? now + _rule.IdleSeconds : now;
+                return now + _rule.IdleSeconds;
             }
 
             return float.MaxValue;
@@ -553,16 +701,27 @@ namespace AlicizaX
                 return;
             }
 
-            _prefab = loaded;
             _prefabLoadCompletionSource = null;
+            if (_prefab == null)
+            {
+                AdoptPrefab(loaded);
+            }
+            else if (loaded != null)
+            {
+                // 在途期间同步路径已取得 Prefab，归还这份重复的租约。
+                loader.UnloadPrefab(loaded);
+            }
+
             completionSource.TrySetResult(_prefab);
         }
 
-        private IGameObjectPoolable[] CollectPoolables(GameObject instance)
+        private static IGameObjectPoolable[] CollectPoolables(GameObject instance)
         {
-            _poolableBuffer.Clear();
-            instance.GetComponentsInChildren(true, _poolableBuffer);
-            return _poolableBuffer.Count == 0 ? Array.Empty<IGameObjectPoolable>() : _poolableBuffer.ToArray();
+            s_PoolableBuffer.Clear();
+            instance.GetComponentsInChildren(true, s_PoolableBuffer);
+            IGameObjectPoolable[] poolables = s_PoolableBuffer.Count == 0 ? Array.Empty<IGameObjectPoolable>() : s_PoolableBuffer.ToArray();
+            s_PoolableBuffer.Clear();
+            return poolables;
         }
 
         private static void InvokeOnPooledDestroy(IGameObjectPoolable[] poolables)
@@ -675,6 +834,97 @@ namespace AlicizaX
         {
             _slots[slotIndex] = default;
             _freeSlots[_freeSlotCount++] = slotIndex;
+        }
+
+        /// <summary>
+        /// 一次预热的异步实例化流水线：同一时刻只有一块在途，Unity 每帧至多集成一块；
+        /// 一块的结果一交出就提交下一块，工作线程克隆下一块与主线程收编这一块重叠进行。
+        /// </summary>
+        private sealed class WarmupPipeline
+        {
+            private readonly int _instancesPerOperation;
+            private int _unsubmitted;
+            private AsyncInstantiateOperation<GameObject> _operation;
+            // 已完成那一块的结果，_next 之前的已交出并置空。
+            private GameObject[] _staged;
+            private int _next;
+
+            public WarmupPipeline(int count, int instancesPerOperation)
+            {
+                _unsubmitted = count;
+                _instancesPerOperation = instancesPerOperation;
+            }
+
+            /// <summary>全部提交且全部交出。</summary>
+            public bool IsDrained => _unsubmitted == 0 && _operation == null && _staged == null;
+
+            public void Submit(GameObject prefab, Transform staging)
+            {
+                if (_operation == null && _unsubmitted > 0)
+                {
+                    int count = Mathf.Min(_instancesPerOperation, _unsubmitted);
+                    _operation = UnityEngine.Object.InstantiateAsync(prefab, count, staging);
+                    _unsubmitted -= count;
+                }
+            }
+
+            /// <summary>交出下一个克隆好的实例（暂存期间被外部销毁时为 null）；在途的那一块还没完成时返回 false。</summary>
+            public bool TryTake(out GameObject instance)
+            {
+                while (_staged == null || _next == _staged.Length)
+                {
+                    _staged = null;
+                    if (_operation == null || !_operation.isDone)
+                    {
+                        instance = null;
+                        return false;
+                    }
+
+                    _staged = _operation.Result;
+                    _next = 0;
+                    _operation = null;
+                }
+
+                instance = _staged[_next];
+                _staged[_next++] = null;
+                return true;
+            }
+
+            /// <summary>丢弃剩余部分：在途的操作交给 Unity 取消（会删除已创建的对象并停止其工作线程任务），已克隆未交出的实例直接销毁。</summary>
+            public void Discard()
+            {
+                _unsubmitted = 0;
+                if (_staged != null)
+                {
+                    DestroyFrom(_staged, _next);
+                    _staged = null;
+                }
+
+                if (_operation != null)
+                {
+                    if (_operation.isDone)
+                    {
+                        DestroyFrom(_operation.Result, 0);
+                    }
+                    else
+                    {
+                        _operation.Cancel();
+                    }
+
+                    _operation = null;
+                }
+            }
+
+            private static void DestroyFrom(GameObject[] instances, int start)
+            {
+                for (int i = start; i < instances.Length; i++)
+                {
+                    if (instances[i] != null)
+                    {
+                        instances[i].SafeDestroySelf();
+                    }
+                }
+            }
         }
     }
 }

@@ -25,6 +25,8 @@ namespace AlicizaX.UI.Editor
         private SerializedProperty _closePreset;
         private SerializedProperty _openEase;
         private SerializedProperty _closeEase;
+        private SerializedProperty _openCurve;
+        private SerializedProperty _closeCurve;
         private SerializedProperty _targetRect;
         private SerializedProperty _canvasGroup;
         private SerializedProperty _useUnscaledTime;
@@ -45,6 +47,8 @@ namespace AlicizaX.UI.Editor
             _closePreset = serializedObject.FindProperty("closePreset");
             _openEase = serializedObject.FindProperty("openEase");
             _closeEase = serializedObject.FindProperty("closeEase");
+            _openCurve = serializedObject.FindProperty("openCurve");
+            _closeCurve = serializedObject.FindProperty("closeCurve");
             _targetRect = serializedObject.FindProperty("targetRect");
             _canvasGroup = serializedObject.FindProperty("canvasGroup");
             _useUnscaledTime = serializedObject.FindProperty("useUnscaledTime");
@@ -92,7 +96,9 @@ namespace AlicizaX.UI.Editor
             AddEnumRow(section.Body, "Open Preset", _openPreset);
             AddEnumRow(section.Body, "Close Preset", _closePreset);
             AddEnumRow(section.Body, "Open Ease", _openEase);
+            AddCurveRow(section.Body, "Open Curve", _openCurve, _openEase);
             AddEnumRow(section.Body, "Close Ease", _closeEase);
+            AddCurveRow(section.Body, "Close Curve", _closeCurve, _closeEase);
 
             AlicizaEditorUI.AddPropertyRow(section.Body, "Open Duration", _openDuration);
             AlicizaEditorUI.AddPropertyRow(section.Body, "Close Duration", _closeDuration);
@@ -270,6 +276,29 @@ namespace AlicizaX.UI.Editor
             var field = new AlicizaEnumField(property);
             field.AddToClassList("alicia-control--grow");
             AlicizaEditorUI.AddRow(parent, caption, field);
+        }
+
+        private static void AddCurveRow(VisualElement parent, string caption, SerializedProperty curve, SerializedProperty ease)
+        {
+            if (curve == null || ease == null)
+            {
+                return;
+            }
+
+            var field = new CurveField { label = string.Empty };
+            field.AddToClassList("alicia-control");
+            field.AddToClassList("alicia-control--grow");
+            field.BindProperty(curve);
+            AlicizaRow row = AlicizaEditorUI.AddRow(parent, caption, field);
+            row.tooltip = "Progress over normalized time (0..1). Presets always finish on the target state.";
+
+            void Refresh() => row.style.display =
+                !ease.hasMultipleDifferentValues && ease.intValue == (int)UITransitionEase.Custom
+                    ? DisplayStyle.Flex
+                    : DisplayStyle.None;
+
+            Refresh();
+            row.TrackPropertyValue(ease, _ => Refresh());
         }
 
         private bool RequiresCanvasGroup()

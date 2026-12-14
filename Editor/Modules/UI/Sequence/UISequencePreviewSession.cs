@@ -15,12 +15,12 @@ namespace AlicizaX.UI.Editor
 
         internal bool IsActive => _driver != null && AnimationMode.InAnimationMode(_driver);
 
-        internal bool Begin(IReadOnlyList<UISequenceClip> clips)
+        internal bool Begin(IReadOnlyList<UISequenceClip> clips, bool reversed = false)
         {
             if (IsActive) return true;
             if (EditorApplication.isPlayingOrWillChangePlaymode || AnimationMode.InAnimationMode()) return false;
 
-            _timeline.Prepare(clips);
+            _timeline.Prepare(clips, reversed: reversed);
             _modifications.Clear();
             foreach (UISequenceTimeline.Track track in _timeline.Tracks)
             {

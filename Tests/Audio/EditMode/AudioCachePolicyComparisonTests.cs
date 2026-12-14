@@ -94,17 +94,17 @@ namespace AlicizaX.Audio.Tests
             int hits = 0, evictions = 0;
             foreach (var access in trace)
             {
-                int beforeCount = f.Debug.ClipCacheCount;
+                int beforeCount = f.ClipCount;
                 if (access.Gap > 0)
                 {
-                    for (var entry = f.Debug.FirstClipCacheEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= access.Gap;
+                    for (var entry = f.FirstEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= access.Gap;
                     f.Tick();
                 }
                 int loads = f.Loader.Loads;
                 Assert.That(f.Audio.Preload(names[access.Id], AudioCachePolicy.Ttl), Is.True);
                 bool hit = f.Loader.Loads == loads;
                 if (hit) hits++;
-                evictions += beforeCount + (hit ? 0 : 1) - f.Debug.ClipCacheCount;
+                evictions += beforeCount + (hit ? 0 : 1) - f.ClipCount;
                 ttlLru.Read(access); lru.Read(access); fifo.Read(access);
             }
             Assert.That(hits, Is.EqualTo(ttlLru.Hits));
@@ -112,20 +112,20 @@ namespace AlicizaX.Audio.Tests
             Assert.That(evictions, Is.EqualTo(ttlLru.Evictions));
             f.CheckCache();
             TestContext.WriteLine("POLICY_HEADER,workload,policy,accesses,hits,loads,evictions,retained_entries");
-            TestContext.WriteLine($"POLICY,{workload},actual-ttl-lru,{trace.Count},{hits},{f.Loader.Loads},{evictions},{f.Debug.ClipCacheCount}");
+            TestContext.WriteLine($"POLICY,{workload},actual-ttl-lru,{trace.Count},{hits},{f.Loader.Loads},{evictions},{f.ClipCount}");
             TestContext.WriteLine($"POLICY,{workload},lru,{trace.Count},{lru.Hits},{lru.Loads},{lru.Evictions},{lru.Count}");
             TestContext.WriteLine($"POLICY,{workload},fifo,{trace.Count},{fifo.Hits},{fifo.Loads},{fifo.Evictions},{fifo.Count}");
             long retained = 0;
-            for (var entry = f.Debug.FirstClipCacheEntry; entry != null; entry = entry.AllNext)
+            for (var entry = f.FirstEntry; entry != null; entry = entry.AllNext)
                 retained += UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(entry.Clip);
             TestContext.WriteLine($"POLICY_RESIDENCY,{workload},{capacity},{ttl},{retained},{ttlLru.ResidentBytes},{lru.ResidentBytes},{fifo.ResidentBytes}");
             MeasurePolicy(workload, trace, capacity, ttl, true, "ttl-lru");
             MeasurePolicy(workload, trace, capacity, float.MaxValue, true, "lru");
             MeasurePolicy(workload, trace, capacity, float.MaxValue, false, "fifo");
             if (workload == "scene-return-after-ttl" && capacity >= 64 && ttl <= 60) Assert.That(lru.Hits, Is.GreaterThan(hits));
-            for (var entry = f.Debug.FirstClipCacheEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= ttl + 1;
+            for (var entry = f.FirstEntry; entry != null; entry = entry.AllNext) entry.LastUseTime -= ttl + 1;
             f.Tick();
-            TestContext.WriteLine($"POLICY_AFTER_IDLE,{workload},actual-ttl-lru,{f.Debug.ClipCacheCount},lru,{lru.Count},fifo,{fifo.Count}");
+            TestContext.WriteLine($"POLICY_AFTER_IDLE,{workload},actual-ttl-lru,{f.ClipCount},lru,{lru.Count},fifo,{fifo.Count}");
             Assert.That(f.Loader.LiveHandles, Is.Zero);
         }
 
@@ -144,7 +144,7 @@ namespace AlicizaX.Audio.Tests
                 for (int i = 0; i < trace.Count; i++)
                 {
                     bool hit = cache.Read(trace[i]);
-                    // A stated model, not a network measurement: 2 ms setup plus 8 MiB/s transfer.
+                    // 假定的加载模型而非实测：建立连接 2 ms，传输 8 MiB/s
                     latency[i] = hit ? 0 : 2 + ClipBytes(trace[i].Id) * 1000.0 / (8 * 1024 * 1024);
                 }
                 long elapsed = Stopwatch.GetTimestamp() - start;

@@ -22,7 +22,7 @@ namespace AlicizaX.Audio.Tests
             wall.transform.position = new Vector3(5, 0, 0);
             wall.AddComponent<BoxCollider>();
             Physics.SyncTransforms();
-            ulong handle = f.Audio.Play3D(AudioType.Ambient, "a", new Vector3(10, 0, 0), true, 0.8f);
+            AudioHandle handle = f.Play(AudioPlayDesc.Address(AudioType.Ambient, "a").At(new Vector3(10, 0, 0)).Looping().WithVolume(0.8f));
             var source = f.Source(handle);
             var filter = source.GetComponent<AudioLowPassFilter>();
             f.Tick();
@@ -40,7 +40,7 @@ namespace AlicizaX.Audio.Tests
             Assert.That(filter.enabled, Is.True);
             f.Audio.Stop(handle);
             Assert.That(filter.enabled, Is.False);
-            ulong next = f.Audio.Play(AudioType.Ambient, "a", true);
+            AudioHandle next = f.Play(AudioPlayDesc.Address(AudioType.Ambient, "a").Looping());
             f.Tick();
             Assert.That(f.Source(next), Is.SameAs(source));
             Assert.That(filter.enabled, Is.False);
@@ -70,7 +70,7 @@ namespace AlicizaX.Audio.Tests
             Assert.That(emitter.IsPlaying, Is.False);
             host.transform.position = new Vector3(10, 0, 0);
             AudioFixture.Call(emitter, "Update");
-            ulong first = emitter.Handle;
+            AudioHandle first = emitter.Handle;
             Assert.That(emitter.IsPlaying, Is.True);
             host.transform.position = new Vector3(11, 0, 0);
             AudioFixture.Call(emitter, "Update");
@@ -80,11 +80,11 @@ namespace AlicizaX.Audio.Tests
             Assert.That(emitter.IsPlaying, Is.False);
             host.transform.position = new Vector3(9, 0, 0);
             AudioFixture.Call(emitter, "Update");
-            ulong stolen = f.Audio.Play(AudioType.Ambient, "a", true);
+            AudioHandle stolen = f.Play(AudioPlayDesc.Address(AudioType.Ambient, "a").Looping());
             Assert.That(emitter.IsPlaying, Is.False);
             AudioFixture.Call(emitter, "Update");
             Assert.That(emitter.IsPlaying, Is.True);
-            Assert.That(f.Audio.IsPlaying(stolen), Is.False);
+            Assert.That(f.IsPlaying(stolen), Is.False);
             f.Listener.enabled = false;
             AudioFixture.Call(emitter, "Update");
             Assert.That(emitter.IsPlaying, Is.False);
@@ -105,7 +105,7 @@ namespace AlicizaX.Audio.Tests
             var target = f.Resources.Keep(new GameObject("moving-target"));
             target.transform.position = new Vector3(20, 0, 0);
             for (int i = 0; i < 64; i++)
-                Assert.That(f.Audio.PlayFollow(AudioType.Ambient, clip, target.transform, new Vector3(0, i, 0), true), Is.Not.Zero);
+                f.Play(AudioPlayDesc.Clip(AudioType.Ambient, clip).Follow(target.transform, new Vector3(0, i, 0)).Looping());
             f.CheckActive(AudioType.Ambient, 64, 64);
             f.Tick();
             yield return AllocationCapture.Measure("audio-follow-occlusion-64-voices", 1000, () =>

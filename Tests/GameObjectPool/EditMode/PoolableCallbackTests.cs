@@ -12,7 +12,7 @@ namespace AlicizaX.GameObjectPool.Tests
         public void CallbacksFireOncePerTransitionInOrder()
         {
             Prefab("fx/hit", poolable: true);
-            Catalog(Entry("fx/hit", PoolPolicy.Fixed, minIdle: 0, soft: 8, hard: 8));
+            Catalog(Entry("fx/hit", hard: 8, idle: 0f));
             Service.LoadPrefab("fx/hit");
             GameObject instance = MustSpawn("fx/hit");
             var probe = instance.GetComponent<PoolableProbe>();
@@ -21,9 +21,22 @@ namespace AlicizaX.GameObjectPool.Tests
             Service.Despawn(instance);
             Assert.That(probe.Calls, Is.EqualTo(new[] { "spawn", "despawn", "spawn", "despawn" }));
             Service.Flush("fx/hit");
-            TickUntil("fx/hit", pool => pool.TotalCount == 0, 8);
             Assert.That(probe.Calls, Is.EqualTo(new[] { "spawn", "despawn", "spawn", "despawn", "destroy" }));
             Assert.That(new[] { probe.Spawns, probe.Despawns, probe.Destroys }, Is.EqualTo(new[] { 2, 2, 1 }));
+        }
+
+        [Test]
+        public void RootPoolableWithoutOwnerInterfaceIsDeactivatedOnDespawn()
+        {
+            // 回归：旧实现只要根节点实现 IGameObjectPoolable 就隐式接管可见性，回收后对象仍保持激活。
+            Prefab("fx/hit", poolable: true);
+            Catalog(Entry("fx/hit"));
+            GameObject instance = MustSpawn("fx/hit");
+            var probe = instance.GetComponent<PoolableProbe>();
+            Service.Despawn(instance);
+            Assert.That(probe.Calls, Is.EqualTo(new[] { "spawn", "despawn" }));
+            Assert.That(instance.activeSelf, Is.False);
+            Assert.That(instance.transform.parent, Is.EqualTo(GroupRoot(PoolEntry.DefaultGroup)));
         }
 
         [Test]
@@ -56,14 +69,14 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
-        public void RootPoolableTakesOverVisibilityAndKeepsInstanceActive()
+        public void RootVisibilityOwnerKeepsInstanceActiveAfterDespawn()
         {
-            Prefab("fx/hit", poolable: true, childPoolables: true);
+            Prefab("fx/hit", childPoolables: true, visibilityOwner: true);
             Catalog(Entry("fx/hit"));
             Service.LoadPrefab("fx/hit");
             var parent = Keep(new GameObject("parent")).transform;
             GameObject instance = MustSpawn("fx/hit", parent);
-            var probe = instance.GetComponent<PoolableProbe>();
+            var probe = instance.GetComponent<VisibilityOwnerProbe>();
             Assert.That(probe.OwnerActiveAtSpawn, Is.True);
             Assert.That(probe.OwnerParentAtSpawn, Is.EqualTo(parent));
             Service.Despawn(instance);
@@ -81,9 +94,22 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
+        public void ChildVisibilityOwnerDoesNotTakeOverTheInstance()
+        {
+            GameObject prefab = Prefab("fx/hit");
+            var child = new GameObject("child-owner");
+            child.transform.SetParent(prefab.transform, false);
+            child.AddComponent<VisibilityOwnerProbe>().Owner = prefab;
+            Catalog(Entry("fx/hit"));
+            GameObject instance = MustSpawn("fx/hit");
+            Service.Despawn(instance);
+            Assert.That(instance.activeSelf, Is.False);
+        }
+
+        [Test]
         public void TakenOverInstanceDeactivatedByItsOwnerIsReactivatedOnSpawn()
         {
-            Prefab("fx/hit", poolable: true);
+            Prefab("fx/hit", visibilityOwner: true);
             Catalog(Entry("fx/hit"));
             Service.LoadPrefab("fx/hit");
             GameObject instance = MustSpawn("fx/hit");
@@ -99,7 +125,7 @@ namespace AlicizaX.GameObjectPool.Tests
         [Test]
         public void DestroyedParentDoesNotTakeTakenOverIdleInstance()
         {
-            Prefab("fx/hit", poolable: true);
+            Prefab("fx/hit", visibilityOwner: true);
             Catalog(Entry("fx/hit"));
             Service.LoadPrefab("fx/hit");
             var parent = Keep(new GameObject("parent")).transform;
@@ -115,7 +141,7 @@ namespace AlicizaX.GameObjectPool.Tests
         [UnityTest]
         public IEnumerator WarmedTakenOverInstancesStayInactiveUntilFirstSpawn()
         {
-            Prefab("fx/hit", poolable: true);
+            Prefab("fx/hit", visibilityOwner: true);
             Catalog(Entry("fx/hit"));
             yield return Wait(Service.WarmupAsync("fx/hit", 2));
             Ledger("fx/hit", 2, 0, 2, true);
@@ -132,7 +158,7 @@ namespace AlicizaX.GameObjectPool.Tests
         [UnityTest]
         public IEnumerator PoolableHitPathsDoNotAllocate()
         {
-            Prefab("fx/owned").AddComponent<CountingPoolable>();
+            Prefab("fx/owned").AddComponent<CountingVisibilityOwner>();
             GameObject managed = Prefab("fx/managed");
             var child = new GameObject("child");
             child.transform.SetParent(managed.transform, false);

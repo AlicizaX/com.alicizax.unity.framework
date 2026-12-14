@@ -44,9 +44,9 @@ namespace AlicizaX.Audio.Tests
             Assert.That(f.Audio.Preload("a", AudioCachePolicy.Default), Is.True);
             var normalized = policy == (AudioCachePolicy)999 ? AudioCachePolicy.Ttl : policy;
             var info = new AudioServiceDebugInfo();
-            f.Debug.FillServiceDebugInfo(info);
+            f.Audio.FillServiceDebugInfo(info);
             Assert.That(info.DefaultCachePolicy, Is.EqualTo(normalized));
-            Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(normalized == AudioCachePolicy.None ? 0 : 1));
+            Assert.That(f.ClipCount, Is.EqualTo(normalized == AudioCachePolicy.None ? 0 : 1));
         }
 
         [Test]
@@ -98,7 +98,7 @@ namespace AlicizaX.Audio.Tests
             Assert.Throws<GameFrameworkException>(() => new AudioService(duplicate, f.Listener, f.Root.transform, f.Mixer, f.Config));
             Assert.Throws<GameFrameworkException>(() => new AudioService(missing, f.Listener, f.Root.transform, f.Mixer, f.Config));
             Assert.That(f.Root.transform.childCount, Is.EqualTo(children));
-            Assert.That(f.Debug.ClipCacheCount, Is.EqualTo(1));
+            Assert.That(f.ClipCount, Is.EqualTo(1));
             Assert.That(f.Audio.Preload("a"), Is.True);
             Assert.That(AppServices.Require<IAudioService>(), Is.SameAs(f.Audio));
         }

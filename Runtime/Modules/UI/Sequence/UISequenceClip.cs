@@ -17,6 +17,7 @@ namespace AlicizaX.UI.Runtime
         [SerializeField] internal float start;
         [SerializeField] internal float duration = 0.25f;
         [SerializeField] internal UITransitionEase ease = UITransitionEase.OutQuad;
+        [SerializeField] internal AnimationCurve curve = AnimationCurve.Linear(0f, 0f, 1f, 1f);
         [SerializeReference] internal UISequenceAction action;
     }
 }

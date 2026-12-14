@@ -53,6 +53,9 @@ namespace AlicizaX.UI.Editor
         private float _cursor;
         private float _duration;
 
+        /// <summary>只读：片段不能选中、拖动或删除，仍可拖动播放头预览。在 Refresh(rebuildTracks: true) 之前设置。</summary>
+        internal bool ReadOnly { get; set; }
+
         internal event Action<int> ClipSelected;
         internal event Action<int, float, float> ClipMoved;
         internal event Action<float> CursorMoved;
@@ -123,7 +126,7 @@ namespace AlicizaX.UI.Editor
 
         private void HandleCommand(EventBase evt, ClipCommand command, bool validate = false)
         {
-            if (command == ClipCommand.None) return;
+            if (command == ClipCommand.None || ReadOnly) return;
             evt.StopPropagation();
             evt.PreventDefault();
             if (validate || _selected < 0 || _dragIndex >= 0) return;
@@ -255,7 +258,7 @@ namespace AlicizaX.UI.Editor
             }
 
             bool marker = clip.action is UISequenceCallbackAction;
-            var bar = new VisualElement { tooltip = ClipTooltip(title) };
+            var bar = new VisualElement { tooltip = ReadOnly ? title : ClipTooltip(title) };
             bar.AddToClassList("alicia-sequence-clip");
             bar.EnableInClassList("alicia-sequence-clip--marker", marker);
             lane.Add(bar);
@@ -266,8 +269,11 @@ namespace AlicizaX.UI.Editor
                 entry.Text = new Label { pickingMode = PickingMode.Ignore };
                 entry.Text.AddToClassList("alicia-sequence-clip__duration");
                 bar.Add(entry.Text);
-                entry.ResizeHandle = MakeResizeHandle();
-                bar.Add(entry.ResizeHandle);
+                if (!ReadOnly)
+                {
+                    entry.ResizeHandle = MakeResizeHandle();
+                    bar.Add(entry.ResizeHandle);
+                }
             }
             _bars.Add(entry);
 
@@ -344,7 +350,7 @@ namespace AlicizaX.UI.Editor
 
         private void BeginDrag(PointerDownEvent evt, ClipBar entry, int index)
         {
-            if (evt.button != 0) return;
+            if (evt.button != 0 || ReadOnly) return;
             bool resize = ReferenceEquals(evt.target, entry.ResizeHandle);
             Focus();
             ClipSelected?.Invoke(index);

@@ -16,20 +16,10 @@ namespace AlicizaX.UI.Runtime
         Toast,
     }
 
-    public enum UITransitionEase
-    {
-        Linear,
-        InQuad,
-        OutQuad,
-        InCubic,
-        OutCubic,
-        InOutCubic,
-        OutBack,
-    }
-
     /// <summary>
     /// 预设转场：由 <see cref="UITransitionRunner"/> 逐帧推进，被下一次 Open 或 Close 打断时上一次的任务在下一帧完成。
     /// 推进不依赖节点是否激活；打断从当前外观出发。
+    /// 预设描述的是打开、关闭两种静止外观，缓动（含自定义曲线）只决定中间过程，结束帧总是落在目标外观上。
     /// </summary>
     [DisallowMultipleComponent]
     public sealed class UIPresetTransition : MonoBehaviour, IUITransition, IUITransitionPlayback
@@ -61,6 +51,8 @@ namespace AlicizaX.UI.Runtime
         [SerializeField] private UITransitionPreset closePreset = UITransitionPreset.FadeScale;
         [SerializeField] private UITransitionEase openEase = UITransitionEase.OutCubic;
         [SerializeField] private UITransitionEase closeEase = UITransitionEase.InCubic;
+        [SerializeField] private AnimationCurve openCurve = AnimationCurve.Linear(0f, 0f, 1f, 1f);
+        [SerializeField] private AnimationCurve closeCurve = AnimationCurve.Linear(0f, 0f, 1f, 1f);
         [SerializeField] private RectTransform targetRect;
         [SerializeField] private CanvasGroup canvasGroup;
         [SerializeField] private bool useUnscaledTime = true;
@@ -80,6 +72,7 @@ namespace AlicizaX.UI.Runtime
         private double _started;
         private float _duration;
         private UITransitionEase _ease;
+        private AnimationCurve _curve;
         private VisualChannels _channels;
         private Phase _end;
         private bool _unscaled;
@@ -105,7 +98,7 @@ namespace AlicizaX.UI.Runtime
                 CaptureCurrentState(out _openState);
             }
             float duration = snap || openPreset == UITransitionPreset.None ? 0f : openDuration;
-            return Play(in _openState, Phase.Opened, openEase, duration);
+            return Play(in _openState, Phase.Opened, openEase, openCurve, duration);
         }
 
         public UniTask Close(bool snap)
@@ -115,10 +108,10 @@ namespace AlicizaX.UI.Runtime
             else if (_phase == Phase.Opened) CaptureCurrentState(out _openState);
             BuildClosedState(closePreset, in _openState, out _closedRest);
             float duration = snap || closePreset == UITransitionPreset.None ? 0f : closeDuration;
-            return Play(in _closedRest, Phase.Closed, closeEase, duration);
+            return Play(in _closedRest, Phase.Closed, closeEase, closeCurve, duration);
         }
 
-        private UniTask Play(in VisualState to, Phase end, UITransitionEase ease, float duration)
+        private UniTask Play(in VisualState to, Phase end, UITransitionEase ease, AnimationCurve curve, float duration)
         {
             int version = ++_version;
             if (duration <= 0f)
@@ -131,6 +124,7 @@ namespace AlicizaX.UI.Runtime
             _to = to;
             _end = end;
             _ease = ease;
+            _curve = UITransitionEasing.ResolveCurve(ease, curve);
             _duration = duration;
             _channels = ResolveChannels(in _from, in _to);
             _unscaled = useUnscaledTime;
@@ -146,7 +140,7 @@ namespace AlicizaX.UI.Runtime
             if (elapsed <= 0f) return true;
             if (elapsed < _duration)
             {
-                Lerp(in _from, in _to, Evaluate(_ease, elapsed / _duration), out VisualState current);
+                Lerp(in _from, in _to, UITransitionEasing.Evaluate(_ease, _curve, elapsed / _duration), out VisualState current);
                 ApplyChannels(_channels, in current);
                 return true;
             }
@@ -282,37 +276,6 @@ namespace AlicizaX.UI.Runtime
             state.Alpha = Mathf.LerpUnclamped(from.Alpha, to.Alpha, t);
         }
 
-        internal static float Evaluate(UITransitionEase ease, float t)
-        {
-            switch (ease)
-            {
-                case UITransitionEase.InQuad:
-                    return t * t;
-                case UITransitionEase.OutQuad:
-                    return 1f - (1f - t) * (1f - t);
-                case UITransitionEase.InCubic:
-                    return t * t * t;
-                case UITransitionEase.OutCubic:
-                {
-                    float inv = 1f - t;
-                    return 1f - inv * inv * inv;
-                }
-                case UITransitionEase.InOutCubic:
-                    return t < 0.5f
-                        ? 4f * t * t * t
-                        : 1f - Mathf.Pow(-2f * t + 2f, 3f) * 0.5f;
-                case UITransitionEase.OutBack:
-                {
-                    const float c1 = 1.70158f;
-                    const float c3 = c1 + 1f;
-                    float inv = t - 1f;
-                    return 1f + c3 * inv * inv * inv + c1 * inv * inv;
-                }
-                default:
-                    return t;
-            }
-        }
-
 #if UNITY_EDITOR
         internal void EditorPreviewOpen(float progress)
         {
@@ -348,8 +311,11 @@ namespace AlicizaX.UI.Runtime
             progress = Mathf.Clamp01(progress);
             UITransitionPreset preset = isOpening ? openPreset : closePreset;
             UITransitionEase ease = isOpening ? openEase : closeEase;
+            AnimationCurve curve = isOpening ? openCurve : closeCurve;
             BuildClosedState(preset, in _editorPreviewRestoreState, out VisualState closedState);
-            float easedProgress = Evaluate(ease, progress);
+            float easedProgress = progress >= 1f
+                ? 1f
+                : UITransitionEasing.Evaluate(ease, UITransitionEasing.ResolveCurve(ease, curve), progress);
 
             VisualState previewState;
             if (isOpening) Lerp(in closedState, in _editorPreviewRestoreState, easedProgress, out previewState);

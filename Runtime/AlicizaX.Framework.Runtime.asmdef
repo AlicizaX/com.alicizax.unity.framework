@@ -5,7 +5,8 @@
         "GUID:b4c00b967a932af48b2e067403eecbe2",
         "GUID:f51ebe6a0ceec4240a699833d6309b23",
         "GUID:e34a5702dd353724aa315fb8011f08c3",
-        "GUID:33661e06c33d31b4c9223810bf503247"
+        "GUID:33661e06c33d31b4c9223810bf503247",
+        "Unity.Burst"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
@@ -14,6 +15,37 @@
     "precompiledReferences": [],
     "autoReferenced": true,
     "defineConstraints": [],
-    "versionDefines": [],
+    "versionDefines": [
+        {
+            "name": "Unity",
+            "expression": "6000.0",
+            "define": "ALICIZAX_AUDIO_RESOURCE"
+        },
+        {
+            "name": "Unity",
+            "expression": "6000.3",
+            "define": "ALICIZAX_AUDIO_GENERATOR"
+        },
+        {
+            "name": "Unity",
+            "expression": "6000.5",
+            "define": "ALICIZAX_LIFECYCLE"
+        },
+        {
+            "name": "Unity",
+            "expression": "6000.7",
+            "define": "ALICIZAX_AUDIO_GENERATOR_6000_7"
+        },
+        {
+            "name": "Unity",
+            "expression": "6000.6",
+            "define": "ALICIZAX_BURST_BUILTIN"
+        },
+        {
+            "name": "com.unity.burst",
+            "expression": "1.8.0",
+            "define": "ALICIZAX_BURST"
+        }
+    ],
     "noEngineReferences": false
 }

@@ -11,29 +11,33 @@ namespace AlicizaX.UI.Runtime
         private const float OverlapTolerance = 0.00001f;
         private const int LinearLookupLimit = 8;
 
+        /// <summary>并行时间线所有片段共用的进度（起止时间、缓动都相同）。</summary>
         internal readonly struct ParallelTiming
         {
             internal readonly float Start;
             internal readonly float End;
-            internal readonly float Duration;
-            internal readonly UITransitionEase Ease;
-            private readonly float _interval;
+            private readonly UITransitionEase _ease;
+            private readonly AnimationCurve _curve;
+            private readonly float _origin;
+            private readonly float _span;
 
-            internal ParallelTiming(float start, float end, float duration, UITransitionEase ease)
+            internal ParallelTiming(float start, float end, UITransitionEase ease, AnimationCurve curve, bool reversed = false)
             {
                 Start = start;
                 End = end;
-                Duration = duration;
-                Ease = ease;
-                _interval = end - start;
+                _ease = ease;
+                _curve = curve;
+                _origin = reversed ? end : start;
+                _span = reversed ? start - end : end - start;
             }
 
-            internal bool Matches(in ParallelTiming other) =>
-                Start == other.Start && End == other.End && Duration == other.Duration && Ease == other.Ease;
+            /// <summary>倒放后的计时：以终点为轴镜像，起点归零。</summary>
+            internal ParallelTiming Reverse() => new(0f, End - Start, _ease, _curve, reversed: true);
 
-            internal float Evaluate(float time) => time >= End ? 1f
-                : time <= Start ? 0f
-                : UIPresetTransition.Evaluate(Ease, (time - Start) / _interval);
+            internal float Evaluate(float time) => UITransitionEasing.Evaluate(_ease, _curve,
+                time >= End ? (_span > 0f ? 1f : 0f)
+                : time <= Start ? (_span > 0f ? 0f : 1f)
+                : (time - _origin) / _span);
         }
 
         internal readonly struct Issue
@@ -95,9 +99,16 @@ namespace AlicizaX.UI.Runtime
             internal int RestIndex;
         }
 
+        /// <summary>
+        /// 片段在 [Start, End] 内取值 Interpolate(From, To, 进度)。From、To 是进度 0、1 处的值，
+        /// 进度 = 缓动((time - Origin) / Span)：正放 Origin=Start、Span&gt;0，倒放 Origin=End、Span&lt;0。
+        /// Start 之前、End 之后分别停在 StartProgress、EndProgress；内置缓动正放时为 0、1，
+        /// 自定义曲线取曲线两端的值（可以不是 0、1，例如回到原值的弹跳）。
+        /// </summary>
         private struct Segment
         {
             internal UISequencePropertyAction Action;
+            internal AnimationCurve Curve;
             internal Vector4 From;
             internal Vector4 To;
             internal Vector4 Delta;
@@ -105,6 +116,10 @@ namespace AlicizaX.UI.Runtime
             internal int TrackIndex;
             internal float Start;
             internal float End;
+            internal float Origin;
+            internal float Span;
+            internal float StartProgress;
+            internal float EndProgress;
             internal UITransitionEase Ease;
             internal int Next;
             internal bool HasEarlierFullValue;
@@ -131,6 +146,7 @@ namespace AlicizaX.UI.Runtime
             internal float Start;
             internal float End;
             internal UITransitionEase Ease;
+            internal AnimationCurve Curve;
             internal UIAnimationProperty Property;
             internal bool MayOverlap;
         }
@@ -138,9 +154,11 @@ namespace AlicizaX.UI.Runtime
         internal sealed class Layout
         {
             private static IComparer<LayoutClip> _clipOrder;
-            private static readonly List<Marker> EmptyMarkers = new(0);
+            internal static readonly List<Marker> EmptyMarkers = new(0);
             private Dictionary<ChannelKey, (int Index, float End)> _channels;
             private List<Marker> _markers;
+            private int[] _reverseOrder = Array.Empty<int>();
+            private bool _hasReverseOrder;
             internal LayoutClip[] Clips = Array.Empty<LayoutClip>();
             internal int ClipCount { get; private set; }
             private IReadOnlyList<UISequenceClip> _source;
@@ -152,6 +170,28 @@ namespace AlicizaX.UI.Runtime
             internal float MarkerDuration { get; private set; }
             internal bool IsParallel { get; private set; }
             internal ParallelTiming Timing { get; private set; }
+
+            /// <summary>倒放时的片段顺序：按正向结束时间从晚到早（即镜像后的开始时间）排列，同时刻保持原顺序。</summary>
+            internal int[] ReverseOrder
+            {
+                get
+                {
+                    if (_hasReverseOrder) return _reverseOrder;
+                    int count = ClipCount;
+                    EnsureCapacity(ref _reverseOrder, count);
+                    int[] order = _reverseOrder;
+                    for (int i = 0; i < count; i++)
+                    {
+                        float end = Clips[i].End;
+                        int position = i;
+                        for (; position > 0 && Clips[order[position - 1]].End < end; position--)
+                            order[position] = order[position - 1];
+                        order[position] = i;
+                    }
+                    _hasReverseOrder = true;
+                    return order;
+                }
+            }
 
             internal bool TryGetChannel(ChannelKey key, out int channel)
             {
@@ -191,6 +231,7 @@ namespace AlicizaX.UI.Runtime
                 int previousCount = ClipCount;
                 EnsureCapacity(ref Clips, count);
                 _markers?.Clear();
+                _hasReverseOrder = false;
                 MarkerDuration = 0f;
 
                 int accepted = CollectClips(clips, count, issues, out bool sorted, out bool sortedMarkers);
@@ -247,6 +288,10 @@ namespace AlicizaX.UI.Runtime
                         continue;
                     }
 
+                    AnimationCurve curve = UITransitionEasing.ResolveCurve(clip.ease, clip.curve);
+                    if (clip.ease == UITransitionEase.Custom && curve == null)
+                        issues?.Add(new Issue(i, "Custom ease needs a curve with at least one key; Linear is used."));
+
                     if (start < previousStart) sorted = false;
                     previousStart = start;
                     Clips[accepted++] = new LayoutClip
@@ -258,6 +303,7 @@ namespace AlicizaX.UI.Runtime
                         Start = start,
                         End = end,
                         Ease = clip.ease,
+                        Curve = curve,
                         Property = action.AnimationProperty,
                     };
                 }
@@ -330,10 +376,11 @@ namespace AlicizaX.UI.Runtime
                 for (int i = 1; i < count; i++)
                 {
                     ref readonly LayoutClip clip = ref Clips[i];
-                    if (clip.Start != first.Start || clip.End != first.End || clip.Ease != first.Ease) return false;
+                    if (clip.Start != first.Start || clip.End != first.End || clip.Ease != first.Ease
+                        || !ReferenceEquals(clip.Curve, first.Curve)) return false;
                 }
 
-                Timing = new ParallelTiming(first.Start, first.End, Mathf.Max(first.End, MarkerDuration), first.Ease);
+                Timing = new ParallelTiming(first.Start, first.End, first.Ease, first.Curve);
                 if (_markers is { Count: > 0 }) ResolveMarkerProgress();
                 return true;
             }
@@ -356,6 +403,9 @@ namespace AlicizaX.UI.Runtime
 
         private int[] _active = Array.Empty<int>();
         private int _activeCount;
+        private Segment[] _forward = Array.Empty<Segment>();
+        private int[] _clipSegments = Array.Empty<int>();
+        private bool _reversed;
         private Rest[] _rest = Array.Empty<Rest>();
         private Dictionary<ChannelKey, int> _restIndices;
         private int _restCount;
@@ -372,24 +422,32 @@ namespace AlicizaX.UI.Runtime
         private bool _initialPoseMatches;
 
         internal float Duration { get; private set; }
+
+        /// <summary>倒放时的镜像轴（正向片段的最晚结束时间）：正向时刻 t 对应倒放时刻 ReverseAxis - t。</summary>
+        internal float ReverseAxis { get; private set; }
         private int _revision;
 
         internal int Revision => _revision;
         internal ArraySegment<Track> Tracks => new(_tracks, 0, _trackCount);
-        internal List<Marker> Markers => _layout.Markers;
+        /// <summary>倒放不镜像回调：回调描述的是打开过程中的时刻，倒过来触发通常没有意义。</summary>
+        internal List<Marker> Markers => _reversed ? Layout.EmptyMarkers : _layout.Markers;
 
         internal int Prepare(IReadOnlyList<UISequenceClip> clips, bool opening = false, bool interrupted = false,
-            List<Issue> issues = null)
+            List<Issue> issues = null, bool reversed = false)
         {
             _previewLayout ??= new Layout();
             _previewLayout.Build(clips, issues);
-            return Prepare(_previewLayout, opening, interrupted, issues);
+            return Prepare(_previewLayout, opening, interrupted, issues, reversed);
         }
 
-        internal int Prepare(Layout layout, bool opening, bool interrupted, List<Issue> issues = null)
+        /// <param name="reversed">
+        /// 倒放 layout（关闭复用打开时间线）：先按正向规则解析所有片段的起止值，再整体镜像，见 <see cref="Reverse"/>。
+        /// </param>
+        internal int Prepare(Layout layout, bool opening, bool interrupted, List<Issue> issues = null, bool reversed = false)
         {
             int revision = ++_revision;
             _layout = layout;
+            _reversed = reversed;
             int oldTrackCount = _trackCount;
             int oldSegmentCount = _segmentCount;
             _trackCount = 0;
@@ -400,7 +458,8 @@ namespace AlicizaX.UI.Runtime
             if (!distinctTracks) ResetChannelTracks(layout.ChannelCount);
             EnsureCapacity(ref _tracks, layout.ChannelCount);
             EnsureCapacity(ref _segments, layout.ClipCount);
-            Duration = layout.MarkerDuration;
+            if (reversed) EnsureCapacity(ref _clipSegments, layout.ClipCount);
+            Duration = reversed ? 0f : layout.MarkerDuration;
             _sampleTime = -1f;
             _initialPoseMatches = distinctTracks;
             int matchedRest = 0;
@@ -410,6 +469,7 @@ namespace AlicizaX.UI.Runtime
             {
                 ref readonly LayoutClip entry = ref clips[i];
                 UISequencePropertyAction action = entry.Action;
+                if (reversed) _clipSegments[i] = -1;
                 if (!action.CanPlay(entry.Target))
                 {
                     issues?.Add(new Issue(entry.Index, "Choose an action that applies to the target component."));
@@ -440,16 +500,16 @@ namespace AlicizaX.UI.Runtime
                     int restIndex = _restCount == 0 ? -1 : FindRest(entry.Key);
                     if (restIndex >= 0)
                     {
-                        original = RestoreOriginal(in _rest[restIndex], current, interrupted);
+                        original = RestoreOriginal(in _rest[restIndex], ref current, interrupted);
                         matchedRest++;
                     }
                     InitTrack(ref track, entry.Key, entry.Target, action, original, current, restIndex);
                     if (!distinctTracks) _trackByChannel[entry.Channel] = trackIndex;
                 }
 
-                Vector4 previous = hasTrack ? _segments[track.Last].To : track.Original;
+                Vector4 previous = hasTrack ? EndValue(in _segments[track.Last]) : track.Original;
                 Vector4 from;
-                if (interrupted && !hasTrack)
+                if (interrupted && !reversed && !hasTrack)
                 {
                     from = track.Initial;
                 }
@@ -466,24 +526,31 @@ namespace AlicizaX.UI.Runtime
                 Vector4 to = action.toMode == UISequenceEndValue.Value
                     ? action.ResolveValue(track.Original, from, action.toValue)
                     : direct ? track.Original : action.ResolveOriginal(track.Original, from);
-                _initialPoseMatches = _initialPoseMatches && direct && track.Initial.Equals(from);
                 ref Segment segment = ref _segments[_segmentCount];
                 segment.Action = action;
+                segment.Curve = entry.Curve;
                 segment.TrackIndex = trackIndex;
                 segment.From = from;
                 segment.To = to;
                 segment.Delta = direct ? to - from : default;
                 segment.Start = entry.Start;
                 segment.End = entry.End;
+                segment.Origin = entry.Start;
+                segment.Span = entry.End - entry.Start;
+                segment.StartProgress = UITransitionEasing.Evaluate(entry.Ease, entry.Curve, 0f);
+                segment.EndProgress = UITransitionEasing.Evaluate(entry.Ease, entry.Curve, 1f);
                 segment.Ease = entry.Ease;
                 segment.Property = entry.Property;
                 segment.Next = -1;
                 segment.HasEarlierFullValue = false;
+                if (reversed) _clipSegments[i] = _segmentCount;
+                else _initialPoseMatches = _initialPoseMatches && direct && track.Initial.Equals(StartValue(in segment));
                 Append(ref track, ref segment, direct || action.WritesFullValue);
                 if (entry.End > Duration) Duration = entry.End;
             }
 
             _authoredSegmentCount = _segmentCount;
+            if (reversed) Reverse(interrupted);
             if (opening && matchedRest < _restCount) AddCloseOnlyTracks(interrupted);
             if (oldTrackCount > _trackCount) Array.Clear(_tracks, _trackCount, oldTrackCount - _trackCount);
             if (oldSegmentCount > _segmentCount) Array.Clear(_segments, _segmentCount, oldSegmentCount - _segmentCount);
@@ -539,11 +606,24 @@ namespace AlicizaX.UI.Runtime
             for (int i = 0; i < _restCount; i++) _restIndices.Add(_rest[i].Key, i);
         }
 
-        private static Vector4 RestoreOriginal(in Rest rest, Vector4 current, bool interrupted)
+        /// <summary>
+        /// 目标仍停在上次写入的值上时恢复记录的原值，并以写入值代替读回值作为当前值
+        /// （欧拉角等属性读回的是同一状态的另一种表示）；否则视为被外部改过，以当前值为新原值，打断时仍恢复原值。
+        /// </summary>
+        private static Vector4 RestoreOriginal(in Rest rest, ref Vector4 current, bool interrupted)
         {
-            if (rest.Action.WritesFullValue) return interrupted || rest.Last == current ? rest.Original : current;
-            return interrupted || rest.Action.MergeWrittenValue(rest.Last, current) == current
-                ? rest.Action.MergeWrittenValue(rest.Original, current)
+            UISequencePropertyAction action = rest.Action;
+            if (action.WritesFullValue)
+            {
+                if (action.IsSameValue(rest.Last, current))
+                {
+                    current = rest.Last;
+                    return rest.Original;
+                }
+                return interrupted ? rest.Original : current;
+            }
+            return interrupted || action.MergeWrittenValue(rest.Last, current) == current
+                ? action.MergeWrittenValue(rest.Original, current)
                 : current;
         }
 
@@ -592,7 +672,7 @@ namespace AlicizaX.UI.Runtime
                 ref readonly Rest rest = ref _rest[i];
                 if (!rest.RestoreOnOpen || rest.Target == null || HasAuthoredTrack(rest.Key)) continue;
                 Vector4 current = rest.Action.Read(rest.Target);
-                Vector4 original = RestoreOriginal(in rest, current, interrupted);
+                Vector4 original = RestoreOriginal(in rest, ref current, interrupted);
                 int index = _trackCount++;
                 EnsureCapacity(ref _tracks, _trackCount);
                 EnsureCapacity(ref _segments, _segmentCount + 1);
@@ -601,13 +681,16 @@ namespace AlicizaX.UI.Runtime
                 track.Applied = current;
                 track.AppliedAction = rest.Action;
                 ref Segment segment = ref _segments[_segmentCount];
+                float end = interrupted ? Duration : 0f;
                 segment = new Segment
                 {
                     Action = rest.Action,
                     TrackIndex = index,
                     From = current,
                     To = original,
-                    End = interrupted ? Duration : 0f,
+                    End = end,
+                    Span = end,
+                    EndProgress = 1f,
                     Next = -1,
                 };
                 Append(ref track, ref segment, rest.Action.WritesFullValue);
@@ -626,15 +709,78 @@ namespace AlicizaX.UI.Runtime
             return false;
         }
 
+        /// <summary>
+        /// 倒放：正向解析好的片段以正向终点为轴镜像，起止值不变、进度反向求值，
+        /// 再按镜像后的开始时间重排并重建每条轨道的片段链。打断时每条轨道倒放后的第一个片段从当前值出发。
+        /// </summary>
+        private void Reverse(bool interrupted)
+        {
+            int count = _segmentCount;
+            float axis = Duration;
+            ReverseAxis = axis;
+            EnsureCapacity(ref _forward, count);
+            Array.Copy(_segments, _forward, count);
+            for (int i = 0; i < _trackCount; i++)
+            {
+                ref Track track = ref _tracks[i];
+                track.First = -1;
+                track.Last = -1;
+                track.Cursor = -1;
+            }
+
+            _segmentCount = 0;
+            _initialPoseMatches = _layout.IsParallel;
+            Duration = 0f;
+            int[] order = _layout.ReverseOrder;
+            int clipCount = _layout.ClipCount;
+            for (int i = 0; i < clipCount; i++)
+            {
+                int source = _clipSegments[order[i]];
+                if (source < 0) continue;
+                ref Segment segment = ref _segments[_segmentCount];
+                segment = _forward[source];
+                float start = axis - segment.End;
+                float end = axis - segment.Start;
+                segment.Start = start;
+                segment.End = end;
+                segment.Origin = end;
+                segment.Span = start - end;
+                (segment.StartProgress, segment.EndProgress) = (segment.EndProgress, segment.StartProgress);
+                segment.Next = -1;
+                segment.HasEarlierFullValue = false;
+                bool direct = segment.Property != UIAnimationProperty.Custom;
+                ref Track track = ref _tracks[segment.TrackIndex];
+                if (track.Last < 0)
+                {
+                    track.ChannelAction = segment.Action;
+                    if (interrupted) Pin(ref segment, segment.StartProgress, track.Initial);
+                    _initialPoseMatches = _initialPoseMatches && direct && track.Initial.Equals(StartValue(in segment));
+                }
+                Append(ref track, ref segment, direct || segment.Action.WritesFullValue);
+                if (end > Duration) Duration = end;
+            }
+            _authoredSegmentCount = _segmentCount;
+        }
+
+        /// <summary>让片段在给定进度处取到 value；只有进度恰为 0 或 1 时能固定到端点上。</summary>
+        private static void Pin(ref Segment segment, float progress, Vector4 value)
+        {
+            if (progress == 1f) segment.To = value;
+            else if (progress == 0f) segment.From = value;
+            else return;
+            if (segment.Property != UIAnimationProperty.Custom) segment.Delta = segment.To - segment.From;
+        }
+
         internal bool TryGetParallelTiming(out ParallelTiming timing)
         {
-            timing = _layout.Timing;
+            timing = _reversed ? _layout.Timing.Reverse() : _layout.Timing;
             return _layout.IsParallel && _segmentCount == _layout.ClipCount && _authoredSegmentCount == _segmentCount;
         }
 
-        internal bool StartParallel()
+        /// <param name="progress">0 时刻的并行进度，即 <see cref="ParallelTiming.Evaluate"/>(0)。</param>
+        internal bool StartParallel(float progress)
         {
-            if (!_initialPoseMatches) return SampleParallel(0f, 0f, atStart: true, atEnd: false);
+            if (!_initialPoseMatches) return SampleParallel(0f, progress);
             _sampleTime = 0f;
             for (int i = 0; i < _trackCount; i++)
             {
@@ -645,8 +791,8 @@ namespace AlicizaX.UI.Runtime
             return true;
         }
 
-        /// <summary>并行时间线：每条轨道恰好一个片段（下标相同），共享同一进度。</summary>
-        internal bool SampleParallel(float time, float progress, bool atStart, bool atEnd)
+        /// <summary>并行时间线：每条轨道恰好一个片段（下标相同），共享同一进度。进度恰为 0、1 时直接取端点值。</summary>
+        internal bool SampleParallel(float time, float progress)
         {
             if (time == _sampleTime) return true;
             int version = _revision;
@@ -661,11 +807,11 @@ namespace AlicizaX.UI.Runtime
                 if (segment.Property != UIAnimationProperty.Custom)
                 {
                     Vector4 value;
-                    if (atEnd)
+                    if (progress == 1f)
                     {
                         value = segment.To;
                     }
-                    else if (atStart)
+                    else if (progress == 0f)
                     {
                         value = segment.From;
                     }
@@ -680,7 +826,7 @@ namespace AlicizaX.UI.Runtime
                 }
                 else
                 {
-                    wrote = WriteParallelAction(ref tracks[i], in segment, progress, atStart, atEnd);
+                    wrote = WriteParallelAction(ref tracks[i], in segment, progress);
                 }
                 if (wrote && version != _revision) return false;
             }
@@ -724,6 +870,9 @@ namespace AlicizaX.UI.Runtime
                 case UIAnimationProperty.ImageFillAmount:
                     Unsafe.As<Image>(target).fillAmount = value.x;
                     break;
+                case UIAnimationProperty.LocalEulerAngles:
+                    Unsafe.As<Transform>(target).localRotation = Quaternion.Euler(value.x, value.y, value.z);
+                    break;
                 default:
                     action.Write(target, value);
                     break;
@@ -732,13 +881,13 @@ namespace AlicizaX.UI.Runtime
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static bool WriteParallelAction(ref Track track, in Segment segment, float progress, bool atStart, bool atEnd)
+        private static bool WriteParallelAction(ref Track track, in Segment segment, float progress)
         {
-            UISequencePropertyAction action = segment.Action;
-            Vector4 value = atEnd ? segment.To : atStart ? segment.From : action.Interpolate(segment.From, segment.To, progress);
+            Vector4 value = ValueAt(in segment, progress);
             if (track.AppliedAction != null && track.Applied.Equals(value)) return false;
             Component target = track.Target;
             if (target == null) return false;
+            UISequencePropertyAction action = segment.Action;
             track.Applied = value;
             track.AppliedAction ??= action;
             action.Write(target, value);
@@ -808,11 +957,20 @@ namespace AlicizaX.UI.Runtime
             return cursor;
         }
 
-        private static Vector4 ValueAt(in Segment segment, float time) =>
-            time >= segment.End ? segment.To
-                : time <= segment.Start ? segment.From
-                : segment.Action.Interpolate(segment.From, segment.To,
-                    UIPresetTransition.Evaluate(segment.Ease, (time - segment.Start) / (segment.End - segment.Start)));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float ProgressAt(in Segment segment, float time) =>
+            time >= segment.End ? segment.EndProgress
+                : time <= segment.Start ? segment.StartProgress
+                : UITransitionEasing.Evaluate(segment.Ease, segment.Curve, (time - segment.Origin) / segment.Span);
+
+        private static Vector4 ValueAt(in Segment segment, float progress) =>
+            progress == 1f ? segment.To
+                : progress == 0f ? segment.From
+                : segment.Action.Interpolate(segment.From, segment.To, progress);
+
+        private static Vector4 StartValue(in Segment segment) => ValueAt(in segment, segment.StartProgress);
+
+        private static Vector4 EndValue(in Segment segment) => ValueAt(in segment, segment.EndProgress);
 
         private bool SampleTrack(int index, float time, bool rewind, int revision, out bool active)
         {
@@ -823,19 +981,18 @@ namespace AlicizaX.UI.Runtime
             active = time >= segment.Start && time < segment.End;
             if (segment.Property != UIAnimationProperty.Custom)
             {
+                float progress = ProgressAt(in segment, time);
                 Vector4 value;
-                if (time >= segment.End)
+                if (progress == 1f)
                 {
                     value = segment.To;
                 }
-                else if (time <= segment.Start)
+                else if (progress == 0f)
                 {
                     value = segment.From;
                 }
                 else
                 {
-                    float progress = UIPresetTransition.Evaluate(segment.Ease,
-                        (time - segment.Start) / (segment.End - segment.Start));
                     value.x = segment.From.x + segment.Delta.x * progress;
                     value.y = segment.From.y + segment.Delta.y * progress;
                     value.z = segment.From.z + segment.Delta.z * progress;
@@ -849,7 +1006,7 @@ namespace AlicizaX.UI.Runtime
 
         private bool SampleCustom(ref Track track, in Segment segment, float time, int revision)
         {
-            Vector4 value = ValueAt(in segment, time);
+            Vector4 value = ValueAt(in segment, ProgressAt(in segment, time));
             UISequencePropertyAction writer = segment.Action;
             Vector4 last = track.AppliedAction != null ? track.Applied : track.Initial;
             bool writesFullValue = segment.WritesFullValue;

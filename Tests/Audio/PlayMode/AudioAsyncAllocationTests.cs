@@ -3,6 +3,7 @@ using System;
 using System.Collections;
 using System.Runtime.CompilerServices;
 using AlicizaX.Audio.Runtime;
+using Cysharp.Threading.Tasks;
 using NUnit.Framework;
 using UnityEditorInternal;
 using UnityEngine.Profiling;
@@ -57,12 +58,13 @@ namespace AlicizaX.Audio.Tests
             f.Loader.CompleteImmediately = false;
             for (int pass = 0; pass < 4; pass++)
             {
-                int callbacks = 0, successes = 0;
-                Action<bool> completed = success => { if (success) successes++; callbacks++; };
-                yield return AllocationCapture.MeasureFrames("complete-64-voices-pass-" + pass, Complete(f, completed),
+                // PreloadAsync 每次调用分配一个等待对象，放在测量区间之外；
+                // 区间内测量 64 个等待者共享一次加载、完成分发与释放的稳态开销
+                var waiter = f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl);
+                yield return AllocationCapture.MeasureFrames("complete-64-voices-pass-" + pass, Complete(f),
                     sample => Assert.That(sample.Bytes - sample.BackendBytes, Is.LessThanOrEqualTo(pass == 0 ? 128 * 1024 : 64)), pass == 3);
-                Assert.That(callbacks, Is.EqualTo(1));
-                Assert.That(successes, Is.EqualTo(1));
+                Assert.That(waiter.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+                Assert.That(waiter.GetAwaiter().GetResult(), Is.True);
                 Assert.That(f.Loader.LiveHandles, Is.Zero);
                 f.CheckOwnership();
                 yield return AllocationCapture.MeasureFrames("cancel-64-voices-pass-" + pass, Cancel(f),
@@ -73,10 +75,10 @@ namespace AlicizaX.Audio.Tests
             Assert.That(f.Loader.Loads, Is.EqualTo(8));
         }
 
-        private static IEnumerator Complete(AudioFixture f, Action<bool> completed)
+        private static IEnumerator Complete(AudioFixture f)
         {
-            for (int i = 0; i < 64; i++) Assert.That(f.Audio.PlayAsync(AudioType.Sound, "a", true), Is.Not.Zero);
-            f.Audio.PreloadAsync("a", AudioCachePolicy.Ttl, completed);
+            var desc = AudioPlayDesc.Address(AudioType.Sound, "a").Looping().LoadAsync();
+            for (int i = 0; i < 64; i++) Assert.That(f.Audio.Play(desc).IsValid, Is.True);
             f.CheckActive(AudioType.Sound, 64, 64);
             yield return null;
             yield return null;
@@ -84,17 +86,18 @@ namespace AlicizaX.Audio.Tests
             yield return AudioFixture.Frames();
             f.CheckActive(AudioType.Sound, 64, 64);
             Assert.That(f.Entry("a").RefCount, Is.EqualTo(64));
-            f.Audio.StopAll(false);
+            f.Audio.Master.StopAll();
             Assert.That(f.Audio.Unload("a"), Is.True);
             yield return AudioFixture.Frames();
         }
 
         private static IEnumerator Cancel(AudioFixture f)
         {
-            for (int i = 0; i < 64; i++) Assert.That(f.Audio.PlayAsync(AudioType.Sound, "a", true), Is.Not.Zero);
+            var desc = AudioPlayDesc.Address(AudioType.Sound, "a").Looping().LoadAsync();
+            for (int i = 0; i < 64; i++) Assert.That(f.Audio.Play(desc).IsValid, Is.True);
             f.CheckActive(AudioType.Sound, 64, 64);
             yield return null;
-            f.Audio.StopAll(false);
+            f.Audio.Master.StopAll();
             yield return AudioFixture.Frames();
         }
     }

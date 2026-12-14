@@ -32,17 +32,14 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
-        public void SyncSpawnDoesNotLoadPrefabAndLoadThenSpawnCreatesInstance()
+        public void SyncSpawnColdLoadsThePrefabOnceThenHitsIdleInstances()
         {
+            // 回归：旧实现同步 Spawn 遇到未加载的 Prefab 时静默返回 null。
             Prefab("fx/hit");
             Catalog(Entry("fx/hit", hard: 4));
-            Assert.That(Service.Spawn("fx/hit"), Is.Null);
-            Assert.That(Loader.LoadCalls, Is.Zero);
-            Assert.That(RuntimePool("fx/hit"), Is.Not.Null);
-            Ledger("fx/hit", 0, 0, 0, false);
-            Assert.That(Service.LoadPrefab("fx/hit"), Is.SameAs(Loader.Prefabs["fx/hit"]));
-            Assert.That(Loader.LoadCalls, Is.EqualTo(1));
             GameObject first = MustSpawn("fx/hit");
+            Assert.That(Loader.LoadCalls, Is.EqualTo(1));
+            Assert.That(ColdLoadCount("fx/hit"), Is.EqualTo(1));
             Assert.That(first.GetComponent<GameObjectPoolHandle>(), Is.Not.Null);
             Assert.That(first.activeSelf, Is.True);
             Ledger("fx/hit", 1, 1, 0, true);
@@ -52,6 +49,19 @@ namespace AlicizaX.GameObjectPool.Tests
             GameObject hit = MustSpawn("fx/hit");
             Assert.That(hit, Is.SameAs(first));
             Assert.That(HitCount("fx/hit"), Is.EqualTo(1));
+            Assert.That(Loader.LoadCalls, Is.EqualTo(1));
+            Assert.That(ColdLoadCount("fx/hit"), Is.EqualTo(1));
+            Assert.That(Loader.LiveLeases, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void PreloadedPrefabIsNotCountedAsColdLoad()
+        {
+            Prefab("fx/hit");
+            Catalog(Entry("fx/hit"));
+            Assert.That(Service.LoadPrefab("fx/hit"), Is.SameAs(Loader.Prefabs["fx/hit"]));
+            Service.Despawn(MustSpawn("fx/hit"));
+            Assert.That(ColdLoadCount("fx/hit"), Is.Zero);
             Assert.That(Loader.LoadCalls, Is.EqualTo(1));
         }
 
@@ -85,22 +95,29 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
-        public void SpawnReturnsNullUntilThePrefabIsLoaded()
+        public void SpawnAfterIdleExpiryUnloadedThePrefabStillReturnsAnInstance()
         {
-            Catalog(Entry("fx/hit"));
+            // 回归：默认配置下实例全部超时销毁后 Prefab 被卸载，之后的同步 Spawn 曾经静默返回 null。
             Prefab("fx/hit");
-            Assert.That(Service.Spawn("fx/hit"), Is.Null);
-            Ledger("fx/hit", 0, 0, 0, false);
+            Catalog(Entry("fx/hit"));
             Service.LoadPrefab("fx/hit");
-            GameObject instance = MustSpawn("fx/hit");
-            Service.Despawn(instance);
+            GameObject first = MustSpawn("fx/hit");
+            Service.Despawn(first);
+            RuntimePool("fx/hit").ExecuteMaintenance(Time.unscaledTime + PoolEntry.DefaultIdleSeconds + 1f);
+            Ledger("fx/hit", 0, 0, 0, false);
+            Assert.That(Loader.LiveLeases, Is.Zero);
+            GameObject second = MustSpawn("fx/hit");
+            Assert.That(second, Is.Not.SameAs(first));
+            Assert.That(ColdLoadCount("fx/hit"), Is.EqualTo(1));
+            Ledger("fx/hit", 1, 1, 0, true);
+            Service.Despawn(second);
         }
 
         [Test]
         public void HardCapacityRejectsMissButIdleHitStillWorks()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", minIdle: 0, soft: 1, hard: 1));
+            Catalog(Entry("fx/hit", hard: 1));
             Service.LoadPrefab("fx/hit");
             GameObject first = MustSpawn("fx/hit");
             LogAssert.Expect(LogType.Warning, new Regex("HardCapacity reached"));

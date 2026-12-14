@@ -21,10 +21,10 @@ namespace AlicizaX.GameObjectPool.Tests
         public void RestoreTimeScale() => Time.timeScale = _timeScale;
 
         [UnityTest]
-        public IEnumerator BurstTrimUsesUnscaledTimeAndHonorsIdleSeconds()
+        public IEnumerator IdleTrimUsesUnscaledTimeAndHonorsIdleSeconds()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", PoolPolicy.Burst, minIdle: 0, soft: 8, hard: 16, idle: 0.05f));
+            Catalog(Entry("fx/hit", hard: 16, idle: 0.05f));
             FillIdle("fx/hit", 3);
             Tick();
             Ledger("fx/hit", 3, 0, 3, true);
@@ -34,10 +34,10 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [UnityTest]
-        public IEnumerator TimeScaleZeroDoesNotFreezeBurstIdleTrim()
+        public IEnumerator TimeScaleZeroDoesNotFreezeIdleTrim()
         {
             Prefab("fx/hit");
-            Catalog(Entry("fx/hit", PoolPolicy.Burst, minIdle: 0, soft: 8, hard: 16, idle: 0.05f));
+            Catalog(Entry("fx/hit", hard: 16, idle: 0.05f));
             FillIdle("fx/hit", 3);
             Time.timeScale = 0f;
             Tick();
