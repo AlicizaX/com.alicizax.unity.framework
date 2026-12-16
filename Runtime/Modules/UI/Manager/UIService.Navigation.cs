@@ -149,9 +149,10 @@ namespace AlicizaX.UI.Runtime
                     return new UIRouteResult(UIRouteStatus.OpenFailed);
                 Begin(target.UIType);
                 int version = _version;
-                // 只有由本次导航打开的窗口才登记为待提交；已经打开或正在加载的窗口不是这次导航带来的，取消时不该被关
+                // 只有由本次导航打开的窗口才登记为待提交；已经打开或已有打开请求的加载中窗口不是这次导航带来的，取消时不该被关
                 UIWindow existing = _ui.GetWindow(info.Handle);
-                if (existing == null || existing.State is UIState.Closed or UIState.Closing) _pending = target.UIType;
+                if (existing == null || existing.State is UIState.Closed or UIState.Closing ||
+                    existing.State == UIState.Loading && !existing.OpenOnLoaded) _pending = target.UIType;
                 UIWindow window = _ui.OpenWindow(info, target.UserData, sync: false);
                 if (window == null)
                 {

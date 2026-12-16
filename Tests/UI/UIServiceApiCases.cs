@@ -184,6 +184,141 @@ namespace AlicizaX.UI.Tests
             AssertQueries(open: false, window: null);
         }
 
+        [UnityTest]
+        public IEnumerator PreloadInitializesWithoutOpeningAndIsReusedByTheFirstOpen()
+        {
+            bool preloaded = false;
+            yield return _fixture.Wait(_fixture.Service.PreloadUIAsync<UIProbeWindow>(), value => preloaded = value);
+            Assert.That(preloaded, Is.True);
+            UIProbeWindow window = _fixture.Service.GetUI<UIProbeWindow>();
+            Assert.That(window, Is.Not.Null);
+            Assert.That(window.State, Is.EqualTo(UIState.Closed));
+            Assert.That(window.Visible, Is.False);
+            Assert.That(window.LayerIndex, Is.LessThan(0));
+            Assert.That(window.Initializes, Is.EqualTo(1));
+            Assert.That(window.Opens, Is.Zero);
+            Assert.That(_fixture.Service.IsOpen<UIProbeWindow>(), Is.False);
+            _fixture.Verify();
+
+            yield return _fixture.Wait(_fixture.Service.PreloadUIAsync(typeof(UIProbeWindow).TypeHandle), value => preloaded = value);
+            Assert.That(preloaded, Is.True);
+            Assert.That(_fixture.Loader.Loads, Is.EqualTo(1));
+
+            UIProbeWindow shown = null;
+            yield return _fixture.Wait(_fixture.Service.ShowUI<UIProbeWindow>("arg"), value => shown = value);
+            Assert.That(shown, Is.SameAs(window));
+            Assert.That(_fixture.Loader.Loads, Is.EqualTo(1));
+            Assert.That(window.Initializes, Is.EqualTo(1));
+            Assert.That(window.Opens, Is.EqualTo(1));
+            Assert.That(window.Argument, Is.EqualTo("arg"));
+            _fixture.Verify();
+
+            yield return _fixture.Wait(_fixture.Service.PreloadUIAsync<UIProbeWindow>(), value => preloaded = value);
+            Assert.That(preloaded, Is.True);
+            Assert.That(window.State, Is.EqualTo(UIState.Opened), "Preloading an open window must not touch it.");
+        }
+
+        [Test]
+        public void PreloadedWindowIgnoresCacheTimeUntilItsFirstOpen()
+        {
+            Assert.That(_fixture.Service.PreloadUIAsync<UIZeroCacheWindow>().GetAwaiter().GetResult(), Is.True);
+            UIZeroCacheWindow window = _fixture.Service.GetUI<UIZeroCacheWindow>();
+            Assert.That(window, Is.Not.Null);
+            _fixture.Service.CloseUI<UIZeroCacheWindow>();
+            Assert.That(window.State, Is.EqualTo(UIState.Closed), "A non-forced close leaves a preloaded window alone.");
+            Assert.That(_fixture.Service.ShowUISync<UIZeroCacheWindow>(), Is.SameAs(window));
+            _fixture.Service.CloseUI<UIZeroCacheWindow>(snap: true);
+            Assert.That(window.State, Is.EqualTo(UIState.Destroyed), "After the first open CacheTime applies again.");
+            Assert.That(window.Destroys, Is.EqualTo(1));
+            Assert.That(_fixture.Service.GetUI<UIZeroCacheWindow>(), Is.Null);
+        }
+
+        [Test]
+        public void ForcedCloseReleasesAPreloadedWindow()
+        {
+            Assert.That(_fixture.Service.PreloadUIAsync<UISecondWindow>().GetAwaiter().GetResult(), Is.True);
+            UISecondWindow window = _fixture.Service.GetUI<UISecondWindow>();
+            _fixture.Service.CloseUI<UISecondWindow>(force: true);
+            Assert.That(window.State, Is.EqualTo(UIState.Destroyed));
+            Assert.That(_fixture.Service.GetUI<UISecondWindow>(), Is.Null);
+            _fixture.Verify();
+        }
+
+        [UnityTest]
+        public IEnumerator ShowDuringPreloadOpensOnceTheLoadCompletes()
+        {
+            _fixture.Loader.Deferred = true;
+            UniTask<bool> preload = _fixture.Service.PreloadUIAsync<UIProbeWindow>();
+            UniTask<UIProbeWindow> show = _fixture.Service.ShowUI<UIProbeWindow>("arg");
+            LogAssert.Expect(LogType.Warning, new Regex("is loading asynchronously"));
+            Assert.That(_fixture.Service.ShowUISync<UIProbeWindow>(), Is.Null);
+            Assert.That(_fixture.Loader.Loads, Is.EqualTo(1));
+            _fixture.Loader.Deliver();
+            bool preloaded = false;
+            UIProbeWindow window = null;
+            yield return _fixture.Wait(preload, value => preloaded = value);
+            yield return _fixture.Wait(show, value => window = value);
+            Assert.That(preloaded, Is.True);
+            Assert.That(window, Is.Not.Null);
+            Assert.That(window.State, Is.EqualTo(UIState.Opened));
+            Assert.That(window.Argument, Is.EqualTo("arg"));
+            Assert.That(window.Initializes, Is.EqualTo(1));
+            Assert.That(window.Opens, Is.EqualTo(1));
+            _fixture.Verify();
+        }
+
+        [UnityTest]
+        public IEnumerator ClosingDuringPreloadCancelsTheLoad()
+        {
+            _fixture.Loader.Deferred = true;
+            UniTask<bool> preload = _fixture.Service.PreloadUIAsync<UIProbeWindow>();
+            _fixture.Service.CloseUI<UIProbeWindow>();
+            bool preloaded = true;
+            yield return _fixture.Wait(preload, value => preloaded = value);
+            Assert.That(preloaded, Is.False);
+            Assert.That(_fixture.Service.GetUI<UIProbeWindow>(), Is.Null);
+            _fixture.Verify();
+        }
+
+        [UnityTest]
+        public IEnumerator CancellingAPreloadWaitKeepsTheLoadRunning()
+        {
+            _fixture.Loader.Deferred = true;
+            using var cancellation = new CancellationTokenSource();
+            UniTask<bool> cancelled = _fixture.Service.PreloadUIAsync<UIProbeWindow>(cancellation.Token);
+            UniTask<bool> other = _fixture.Service.PreloadUIAsync<UIProbeWindow>();
+            cancellation.Cancel();
+            bool result = true;
+            yield return _fixture.Wait(cancelled, value => result = value);
+            Assert.That(result, Is.False);
+            _fixture.Loader.Deliver();
+            yield return _fixture.Wait(other, value => result = value);
+            Assert.That(result, Is.True);
+            Assert.That(_fixture.Service.GetUI<UIProbeWindow>().State, Is.EqualTo(UIState.Closed));
+        }
+
+        [Test]
+        public void PreloadRejectsInvalidRequestsWithoutLoading()
+        {
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            Assert.That(_fixture.Service.PreloadUIAsync<UIProbeWindow>(cancellation.Token).GetAwaiter().GetResult(), Is.False);
+            LogAssert.Expect(LogType.Error, new Regex("Unknown UI type handle"));
+            Assert.That(_fixture.Service.PreloadUIAsync(default(RuntimeTypeHandle)).GetAwaiter().GetResult(), Is.False);
+            LogAssert.Expect(LogType.Error, new Regex("must be a window"));
+            Assert.That(_fixture.Service.PreloadUIAsync(typeof(UIProbeWidget).TypeHandle).GetAwaiter().GetResult(), Is.False);
+            Assert.That(_fixture.Loader.Loads, Is.Zero);
+        }
+
+        [Test]
+        public void FailedPreloadReturnsFalse()
+        {
+            _fixture.Loader.Fail = true;
+            LogAssert.Expect(LogType.Error, new Regex("could not be loaded"));
+            Assert.That(_fixture.Service.PreloadUIAsync<UIProbeWindow>().GetAwaiter().GetResult(), Is.False);
+            Assert.That(_fixture.Service.GetUI<UIProbeWindow>(), Is.Null);
+        }
+
         private void AssertQueries(bool open, UIProbeWindow window)
         {
             Assert.That(_fixture.Service.IsOpen<UIProbeWindow>(), Is.EqualTo(open));

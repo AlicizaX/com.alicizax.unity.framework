@@ -183,6 +183,26 @@ namespace AlicizaX.UI.Tests
             _fixture.Verify();
         }
 
+        [UnityTest]
+        public IEnumerator SupersededNavigationDoesNotOpenAPreloadingWindow()
+        {
+            Success(_fixture.Service.Navigation.NavigateTo<UIProbeWindow>());
+            _fixture.Loader.Deferred = true;
+            UniTask<bool> preload = _fixture.Service.PreloadUIAsync<UISecondWindow>();
+            var navigation = _fixture.Service.Navigation.NavigateTo<UISecondWindow>();
+            var other = _fixture.Service.Navigation.NavigateTo<UIThirdWindow>();
+            _fixture.Loader.Deliver();
+            yield return Expect(navigation, UIRouteStatus.Cancelled);
+            Assert.That(_fixture.Service.IsOpen<UISecondWindow>(), Is.False);
+            bool preloaded = true;
+            yield return _fixture.Wait(preload, value => preloaded = value);
+            Assert.That(preloaded, Is.False);
+            _fixture.Loader.Deliver();
+            yield return Expect(other, UIRouteStatus.Success);
+            Assert.That(_fixture.Service.Navigation.CurrentEntry.UIType, Is.EqualTo(typeof(UIThirdWindow)));
+            _fixture.Verify();
+        }
+
         [Test]
         public void RouteEntryCarriesUserDataAsValue()
         {

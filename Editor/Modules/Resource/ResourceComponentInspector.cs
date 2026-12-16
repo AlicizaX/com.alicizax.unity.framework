@@ -39,7 +39,8 @@ namespace AlicizaX.Resource.Editor
         private readonly ResourceScopeInfo[] _scopeInfos = new ResourceScopeInfo[DebugPageSize];
         private readonly ResourceBindingInfo[] _bindingInfos = new ResourceBindingInfo[DebugPageSize];
 
-        private SerializedProperty _milliseconds = null;
+        private SerializedProperty _operationTimeSlice = null;
+        private SerializedProperty _loadingBudget = null;
         private SerializedProperty _maxUnloadUnusedAssetsInterval = null;
         private SerializedProperty _useSystemUnloadUnusedAssets = null;
         private SerializedProperty _idleAssetExpireTime = null;
@@ -80,7 +81,8 @@ namespace AlicizaX.Resource.Editor
 
         private void CacheProperties()
         {
-            _milliseconds = Find("milliseconds");
+            _operationTimeSlice = Find("operationTimeSlice");
+            _loadingBudget = Find("loadingBudget");
             _maxUnloadUnusedAssetsInterval = Find("maxUnloadUnusedAssetsInterval");
             _useSystemUnloadUnusedAssets = Find("useSystemUnloadUnusedAssets");
             _idleAssetExpireTime = Find("idleAssetExpireTime");
@@ -96,7 +98,7 @@ namespace AlicizaX.Resource.Editor
 
         protected override void BuildInspector(VisualElement root)
         {
-            if (_milliseconds == null)
+            if (_operationTimeSlice == null)
             {
                 CacheProperties();
             }
@@ -237,18 +239,34 @@ namespace AlicizaX.Resource.Editor
             AlicizaSection section = AlicizaEditorUI.CreateStaticSection("Loading");
             parent.Add(section);
 
-            if (_milliseconds != null)
+            AddLongRow(
+                section.Body,
+                "Time Slice",
+                _operationTimeSlice,
+                "Steady-state YooAsset per-frame time slice for asynchronous operations, in milliseconds (minimum 10).");
+
+            if (_loadingBudget != null)
             {
-                var millisecondsField = new LongField { label = string.Empty, isDelayed = true };
-                millisecondsField.AddToClassList("alicia-control");
-                millisecondsField.AddToClassList("alicia-control--grow");
-                millisecondsField.BindProperty(_milliseconds);
-                AlicizaRow row = AlicizaEditorUI.AddRow(section.Body, "Milliseconds", millisecondsField);
-                SetCaptionTooltip(row, "Maximum per-frame time slice for asynchronous operations, in milliseconds.");
+                AddLongRow(
+                    section.Body,
+                    "Loading Time Slice",
+                    _loadingBudget.FindPropertyRelative(nameof(ResourceLoadBudget.operationTimeSlice)),
+                    "YooAsset time slice while a loading budget scope is active (IResourceService.EnterLoadingBudget), in milliseconds.");
+                AlicizaRow priorityRow = AlicizaEditorUI.AddPropertyRow(
+                    section.Body,
+                    "Loading Priority",
+                    _loadingBudget.FindPropertyRelative(nameof(ResourceLoadBudget.backgroundLoadingPriority)));
+                SetCaptionTooltip(priorityRow, "Application.backgroundLoadingPriority while a loading budget scope is active. Restored on exit.");
+                AlicizaRow uploadRow = AlicizaEditorUI.AddPropertyRow(
+                    section.Body,
+                    "Loading Upload Slice",
+                    _loadingBudget.FindPropertyRelative(nameof(ResourceLoadBudget.asyncUploadTimeSlice)));
+                MakeIntegerRowDelayed(uploadRow);
+                SetCaptionTooltip(uploadRow, "QualitySettings.asyncUploadTimeSlice (1-33 ms) while a loading budget scope is active. Restored on exit.");
             }
             else
             {
-                section.Body.Add(AlicizaEditorUI.CreateHint("Milliseconds property was not found."));
+                section.Body.Add(AlicizaEditorUI.CreateHint("Loading budget property was not found."));
             }
 
             AddIntSliderRow(
@@ -267,6 +285,22 @@ namespace AlicizaX.Resource.Editor
                 "Max FailedTryAgain Count: maximum failed retry attempts.");
         }
 
+        private static void AddLongRow(VisualElement parent, string caption, SerializedProperty property, string tooltip)
+        {
+            if (property == null)
+            {
+                parent.Add(AlicizaEditorUI.CreateHint($"{caption} property was not found."));
+                return;
+            }
+
+            var field = new LongField { label = string.Empty, isDelayed = true };
+            field.AddToClassList("alicia-control");
+            field.AddToClassList("alicia-control--grow");
+            field.BindProperty(property);
+            AlicizaRow row = AlicizaEditorUI.AddRow(parent, caption, field);
+            SetCaptionTooltip(row, tooltip);
+        }
+
         private void BuildUnloadSection(VisualElement parent)
         {
             AlicizaSection section = AlicizaEditorUI.CreateStaticSection("Unload");
@@ -283,7 +317,7 @@ namespace AlicizaX.Resource.Editor
                 var slider = new AlicizaSliderField(MaxUnloadIntervalMin, MaxUnloadIntervalMax);
                 slider.BindProperty(_maxUnloadUnusedAssetsInterval);
                 AlicizaRow row = AlicizaEditorUI.AddRow(section.Body, "Max Unload Interval", slider);
-                SetCaptionTooltip(row, "Max Unload Unused Assets Interval, in seconds.");
+                SetCaptionTooltip(row, "Periodic unload of unused bundles, in seconds. 0 disables it (default); prefer calling UnloadUnusedAssetsAsync at safe points.");
             }
 
             AlicizaRow perFrameRow = AlicizaEditorUI.AddPropertyRow(
@@ -403,6 +437,18 @@ namespace AlicizaX.Resource.Editor
                 status.Body,
                 "Unload Unused Assets",
                 $"{component.LastUnloadUnusedAssetsOperationElapseSeconds:F2} / {component.MaxUnloadUnusedAssetsInterval:F2}");
+
+            if (service != null)
+            {
+                AlicizaRow budgetRow = AlicizaEditorUI.AddValueRow(
+                    status.Body,
+                    "Loading Budget",
+                    service.IsLoadingBudgetActive
+                        ? $"Active ({service.LoadingBudget})"
+                        : $"Steady ({service.OperationTimeSlice}ms / {Application.backgroundLoadingPriority} / upload {QualitySettings.asyncUploadTimeSlice}ms)",
+                    service.IsLoadingBudgetActive ? AlicizaValueTone.Default : AlicizaValueTone.Muted);
+                SetCaptionTooltip(budgetRow, "Whether an IResourceService.EnterLoadingBudget scope is active.");
+            }
 
             string gameVersion = service != null ? service.ApplicableGameVersion : null;
             bool hasGameVersion = !string.IsNullOrEmpty(gameVersion);

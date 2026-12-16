@@ -196,15 +196,18 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 91e581bb79676824f8c04687f21ed727, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  minUnloadUnusedAssetsInterval: 60
-  maxUnloadUnusedAssetsInterval: 300
+  maxUnloadUnusedAssetsInterval: 0
   useSystemUnloadUnusedAssets: 1
   minGCCollectInterval: 30
   decryptionServices: 
   autoUnloadBundleWhenUnused: 0
   _playMode: 0
   packageName: DefaultPackage
-  milliseconds: 30
+  operationTimeSlice: 10
+  loadingBudget:
+    operationTimeSlice: 30
+    backgroundLoadingPriority: 4
+    asyncUploadTimeSlice: 8
   downloadingMaxNum: 10
   failedTryAgain: 3
   assetRecordCapacity: 64

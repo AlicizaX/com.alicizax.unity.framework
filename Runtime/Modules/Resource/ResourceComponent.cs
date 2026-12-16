@@ -1,6 +1,7 @@
 using System;
 using AlicizaX;
 using UnityEngine;
+using UnityEngine.Serialization;
 using YooAsset;
 
 namespace AlicizaX.Resource.Runtime
@@ -15,7 +16,7 @@ namespace AlicizaX.Resource.Runtime
 
         private ResourceService _resourceService;
 
-        [SerializeField] private float maxUnloadUnusedAssetsInterval = 300f;
+        [SerializeField] private float maxUnloadUnusedAssetsInterval = 0f;
 
         [SerializeField] private bool useSystemUnloadUnusedAssets = true;
 
@@ -38,7 +39,32 @@ namespace AlicizaX.Resource.Runtime
         }
 
 
-        [SerializeField] public long milliseconds = 30;
+        [FormerlySerializedAs("milliseconds")]
+        [SerializeField] private long operationTimeSlice = ResourceLoadBudget.MinOperationTimeSlice;
+
+        [SerializeField] private ResourceLoadBudget loadingBudget = ResourceLoadBudget.Default;
+
+        /// <summary>稳态的 YooAsset 每帧异步操作时间片（毫秒），不小于 10。</summary>
+        public long OperationTimeSlice
+        {
+            get => operationTimeSlice;
+            set
+            {
+                operationTimeSlice = Math.Max(value, ResourceLoadBudget.MinOperationTimeSlice);
+                if (_resourceService != null) _resourceService.OperationTimeSlice = operationTimeSlice;
+            }
+        }
+
+        /// <summary>IResourceService.EnterLoadingBudget 期间使用的预算。</summary>
+        public ResourceLoadBudget LoadingBudget
+        {
+            get => loadingBudget;
+            set
+            {
+                loadingBudget = value.Sanitized();
+                if (_resourceService != null) _resourceService.LoadingBudget = loadingBudget;
+            }
+        }
 
         public int downloadingMaxNum = 10;
 
@@ -63,7 +89,10 @@ namespace AlicizaX.Resource.Runtime
 
         public int InternalResourceVersion => _resourceService.InternalResourceVersion;
 
-        /// <summary>周期回收无引用资源包的间隔（秒）；不大于 0 表示关闭周期回收。</summary>
+        /// <summary>
+        /// 周期回收无引用资源包的间隔（秒）；不大于 0 表示关闭（默认）。周期回收在任意帧发起，
+        /// 推荐由业务在安全时机（切场景、关闭大界面后）调用 IResourceService.UnloadUnusedAssetsAsync。
+        /// </summary>
         public float MaxUnloadUnusedAssetsInterval
         {
             get => maxUnloadUnusedAssetsInterval;
@@ -115,6 +144,8 @@ namespace AlicizaX.Resource.Runtime
         private void OnValidate()
         {
             expireProcessCountPerFrame = Mathf.Max(0, expireProcessCountPerFrame);
+            operationTimeSlice = Math.Max(operationTimeSlice, ResourceLoadBudget.MinOperationTimeSlice);
+            loadingBudget = loadingBudget.Sanitized();
         }
 
 
@@ -136,7 +167,8 @@ namespace AlicizaX.Resource.Runtime
             _resourceService.DecryptionServices = decryptionServices;
             _resourceService.AutoUnloadBundleWhenUnused = autoUnloadBundleWhenUnused;
             _resourceService.PlayMode = _playMode;
-            _resourceService.Milliseconds = milliseconds;
+            _resourceService.OperationTimeSlice = operationTimeSlice;
+            _resourceService.LoadingBudget = loadingBudget;
             _resourceService.DownloadingMaxNum = DownloadingMaxNum;
             _resourceService.FailedTryAgain = FailedTryAgain;
             _resourceService.Initialize();

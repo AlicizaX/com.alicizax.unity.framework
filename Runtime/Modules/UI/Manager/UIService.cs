@@ -95,6 +95,12 @@ namespace AlicizaX.UI.Runtime
             return window != null ? ShownOrNull<T>(window) : null;
         }
 
+        public UniTask<bool> PreloadUIAsync<T>(CancellationToken cancellationToken = default) where T : UIWindow =>
+            PreloadAsync(UIMetaRegistry.Require(typeof(T)), cancellationToken);
+
+        public UniTask<bool> PreloadUIAsync(RuntimeTypeHandle handle, CancellationToken cancellationToken = default) =>
+            PreloadAsync(UIMetaRegistry.Require(handle), cancellationToken);
+
         public UIViewTransition CloseUI<T>(bool force = false, bool snap = false) where T : UIWindow =>
             CloseUI(typeof(T).TypeHandle, force, snap);
 

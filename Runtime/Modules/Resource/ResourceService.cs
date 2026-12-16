@@ -74,8 +74,6 @@ namespace AlicizaX.Resource.Runtime
 
         public bool AutoUnloadBundleWhenUnused { get; set; }
 
-        public long Milliseconds { get; set; } = 30;
-
         public int DownloadingMaxNum { get; set; }
 
         public int FailedTryAgain { get; set; }
@@ -95,7 +93,7 @@ namespace AlicizaX.Resource.Runtime
         {
             if (!YooAssets.IsInitialized)
                 YooAssets.Initialize(new ResourceLogger());
-            YooAssets.SetAsyncOperationMaxTimeSlice(Milliseconds);
+            ApplyCurrentOperationTimeSlice();
             if (!YooAssets.TryGetPackage(_defaultPackageName, out ResourcePackage defaultPackage))
                 defaultPackage = YooAssets.CreatePackage(_defaultPackageName);
             _packages[_defaultPackageName] = defaultPackage;
@@ -165,6 +163,7 @@ namespace AlicizaX.Resource.Runtime
             LoadWaiter waiters = ReleaseAllResources();
             DisposeAllScopes();
             AbortUnloads();
+            AbortLoadingBudget();
             _unloadAllAssetsOperations.Clear();
             ClearAssetInfoCache();
             foreach (KeyValuePair<string, ResourcePackage> pair in _packages)

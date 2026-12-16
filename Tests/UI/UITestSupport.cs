@@ -199,6 +199,10 @@ namespace AlicizaX.UI.Tests
 
         void IResourceService.UnloadUnusedAssets(bool releaseIdleAssets) => throw new NotSupportedException();
 
+        ResourceLoadBudgetScope IResourceService.EnterLoadingBudget() => default;
+
+        bool IResourceService.IsLoadingBudgetActive => false;
+
         void IResourceService.ForceUnloadAllAssets() => throw new NotSupportedException();
 
         void IResourceService.ForceUnloadUnusedAssets(bool performGCCollect) => throw new NotSupportedException();

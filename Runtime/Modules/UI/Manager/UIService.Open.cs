@@ -64,6 +64,38 @@ namespace AlicizaX.UI.Runtime
                 : UniTask.FromResult(ShownOrNull<T>(window));
         }
 
+        /// <summary>
+        /// 预加载：不存在时创建并以“不打开”方式开始加载。不进层级、不进缓存计时，
+        /// 窗口保持 Closed 直到首次打开或被强制关闭。
+        /// </summary>
+        private UniTask<bool> PreloadAsync(UIMetaRegistry.UIMetaInfo info, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested) return UniTask.FromResult(false);
+            if (_stopped)
+            {
+                Log.Error("[UI] UIService is not running.");
+                return UniTask.FromResult(false);
+            }
+            if (info == null) return UniTask.FromResult(false);
+            if (!info.IsWindow)
+            {
+                Log.Error("[UI] The UI type must be a window: {0}.", info.ViewType);
+                return UniTask.FromResult(false);
+            }
+            if (!_windows.TryGetValue(info.Handle, out UIWindow window))
+            {
+                window = (UIWindow)CreateView(info);
+                _windows.Add(info.Handle, window);
+                window.LoadHolderAsync(_layers[(int)info.Layer], false, CancellationToken.None).Forget();
+            }
+            return window.State == UIState.Loading
+                ? AwaitPreloaded(window, cancellationToken)
+                : UniTask.FromResult(window.State != UIState.Destroyed);
+        }
+
+        private static async UniTask<bool> AwaitPreloaded(UIWindow window, CancellationToken cancellationToken) =>
+            !await window.AwaitLoaded(cancellationToken).SuppressCancellationThrow() && window.State != UIState.Destroyed;
+
         /// <summary>令牌取消时只结束本次调用的等待并返回 null，窗口照常加载。</summary>
         private static async UniTask<T> AwaitShown<T>(UIWindow window, CancellationToken cancellationToken) where T : UIWindow =>
             await window.AwaitLoaded(cancellationToken).SuppressCancellationThrow() ? null : ShownOrNull<T>(window);

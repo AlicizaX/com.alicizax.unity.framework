@@ -86,7 +86,7 @@ namespace AlicizaX.Resource.Runtime
         }
 
         // ---------------- 未使用资源回收 ----------------
-        // 一轮回收：卸载无引用的资源包 →（Full）Resources.UnloadUnusedAssets →（Full）按最小间隔 GC。
+        // 一轮回收：卸载无引用的资源包 →（Full）Resources.UnloadUnusedAssets →（Full）GC，距上次不足最小间隔则跳过。
         // 同一时刻只有一轮在途；在途期间到来的请求并入下一轮。下一轮在本轮结束后才发起资源包卸载，
         // 所以一定覆盖请求方调用前释放的资源。轮次由 ProcessFrame 推进。
         // 完成源只在有人等待时创建：不等待的回收（周期、低内存、UnloadUnusedAssets）不产生托管分配。
@@ -103,7 +103,6 @@ namespace AlicizaX.Resource.Runtime
         private float _lastUnloadTime;
         private bool _unloadClockStarted;
         private float _lastGCTime = float.NegativeInfinity;
-        private bool _gcPending;
 
         /// <summary>周期回收无引用资源包的间隔（秒）；不大于 0 表示关闭周期回收。</summary>
         public float UnloadUnusedAssetsInterval { get; set; }
@@ -111,14 +110,15 @@ namespace AlicizaX.Resource.Runtime
         /// <summary>Full 级回收是否执行 Resources.UnloadUnusedAssets。</summary>
         public bool UseSystemUnloadUnusedAssets { get; set; } = true;
 
-        /// <summary>两次 GC 的最小间隔（秒）。间隔内的 Full 请求把 GC 推迟到间隔满足后执行一次。</summary>
+        /// <summary>
+        /// 两次 GC 的最小间隔（秒）。间隔内完成的 Full 回收跳过 GC，而不是推迟：
+        /// GC 只发生在调用方选定的回收时机，不会在之后某个任意帧补做。
+        /// </summary>
         public float MinGCCollectInterval { get; set; } = 30f;
 
         internal float UnloadUnusedAssetsElapsed => _now - _lastUnloadTime;
 
         internal bool IsUnloadingUnusedAssets => _unloadActive;
-
-        internal bool IsGCCollectPending => _gcPending;
 
         public UniTask UnloadUnusedAssetsAsync(ResourceUnloadLevel level = ResourceUnloadLevel.IdleAssets,
             CancellationToken cancellationToken = default)
@@ -222,19 +222,17 @@ namespace AlicizaX.Resource.Runtime
             _unloadActive = false;
             _activeUnloadCompletion = null;
             if (full)
-                _gcPending = true;
-            TryCollectGarbage();
+                CollectGarbage();
             if (_unloadQueued)
                 StartQueuedUnload();
             finished?.TrySetResult();
         }
 
-        private void TryCollectGarbage()
+        private void CollectGarbage()
         {
-            if (!_gcPending || _unloadActive || _now - _lastGCTime < MinGCCollectInterval)
+            if (_now - _lastGCTime < MinGCCollectInterval)
                 return;
 
-            _gcPending = false;
             _lastGCTime = _now;
             Log.Info("GC.Collect...");
             GC.Collect();
@@ -250,7 +248,6 @@ namespace AlicizaX.Resource.Runtime
             }
 
             AdvanceUnload();
-            TryCollectGarbage();
             if (UnloadUnusedAssetsInterval > 0f && !_unloadActive && _now - _lastUnloadTime >= UnloadUnusedAssetsInterval)
                 RequestUnload(ResourceUnloadLevel.UnusedBundles);
         }
@@ -260,7 +257,6 @@ namespace AlicizaX.Resource.Runtime
         {
             _unloadUnusedAssetsOperations.Clear();
             _systemUnloadOperation = null;
-            _gcPending = false;
             _unloadActive = false;
             _unloadQueued = false;
             UniTaskCompletionSource active = _activeUnloadCompletion;

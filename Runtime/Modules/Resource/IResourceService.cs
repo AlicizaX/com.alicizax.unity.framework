@@ -54,6 +54,18 @@ namespace AlicizaX.Resource.Runtime
 
         /// <summary>低内存：按 Full 力度回收。</summary>
         void OnLowMemory();
+
+        /// <summary>
+        /// 进入加载预算：引用计数作用域，存在任一作用域时按 <see cref="IResourcePackageService.LoadingBudget"/>
+        /// 放大 YooAsset 时间片、后台加载优先级与异步上传时间片，最后一个作用域退出时恢复稳态。
+        /// <para>在加载遮罩完全盖住画面后进入、遮罩开始退场前退出：预算放大后单帧可能长达几十毫秒。可嵌套、可交叠。</para>
+        /// <para>进入时记下 Application.backgroundLoadingPriority 与 QualitySettings.asyncUploadTimeSlice，退出时还原；
+        /// 稳态下这两项归项目自己设置。主场景切换不会自动进入——挂起式加载可能发生在游戏进行中。</para>
+        /// </summary>
+        ResourceLoadBudgetScope EnterLoadingBudget();
+
+        /// <summary>是否有尚未退出的加载预算作用域。</summary>
+        bool IsLoadingBudgetActive { get; }
     }
 
     /// <summary>回收未使用资源的力度，后一级包含前一级。</summary>
@@ -79,7 +91,11 @@ namespace AlicizaX.Resource.Runtime
 
         bool AutoUnloadBundleWhenUnused { get; set; }
 
-        long Milliseconds { get; set; }
+        /// <summary>稳态的 YooAsset 每帧异步操作时间片（毫秒），不小于 <see cref="ResourceLoadBudget.MinOperationTimeSlice"/>。</summary>
+        long OperationTimeSlice { get; set; }
+
+        /// <summary><see cref="IResourceService.EnterLoadingBudget"/> 期间使用的预算；设置时钳制到有效范围，作用域内修改立即生效。</summary>
+        ResourceLoadBudget LoadingBudget { get; set; }
 
         int DownloadingMaxNum { get; set; }
 

@@ -34,6 +34,7 @@ namespace AlicizaX.UI.Runtime
         private object _userData;
         private int _lifecycleVersion;
         private bool _destroyOnClosed;
+        private bool _openOnLoaded;
         private EventListenerProxy _events;
         private ResourceScope _resources;
         private CancellationTokenSource _destroyCancellation;
@@ -47,6 +48,9 @@ namespace AlicizaX.UI.Runtime
         internal UIHolderObjectBase Holder => _holder;
 
         internal bool IsEnabled => _state is UIState.Opening or UIState.Opened && ParentEnabled;
+
+        /// <summary>加载中是否已有打开请求（加载完成后会打开）。</summary>
+        internal bool OpenOnLoaded => _state == UIState.Loading && _openOnLoaded;
 
         private protected virtual bool ParentEnabled => true;
 
@@ -139,9 +143,11 @@ namespace AlicizaX.UI.Runtime
         internal void LoadHolder(Transform parent, bool open) =>
             AttachHolder(UIHolderFactory.Load(MetaInfo.HolderType, parent), open);
 
+        /// <param name="open">加载完成后打开；加载期间的 OpenView/CloseView 会改写这个请求。</param>
         /// <param name="cancellationToken">调用方的取消：视图仍在加载时取消即销毁它。</param>
         internal async UniTask LoadHolderAsync(Transform parent, bool open, CancellationToken cancellationToken)
         {
+            if (open) _openOnLoaded = true;
             UIHolderObjectBase holder;
             using (cancellationToken.Register(CancelLoading, this))
             {
@@ -162,7 +168,7 @@ namespace AlicizaX.UI.Runtime
                 return;
             }
 
-            AttachHolder(holder, open);
+            AttachHolder(holder, false);
         }
 
         private void AttachHolder(UIHolderObjectBase holder, bool open)
@@ -175,14 +181,16 @@ namespace AlicizaX.UI.Runtime
 
             _holder = holder;
             holder.Bind(this);
+            bool openNow = open || _openOnLoaded;
+            _openOnLoaded = false;
             _state = UIState.Closed;
             BindVisuals(holder);
             if (!InvokeLifecycle(UILifecycle.Initialize)) return;
             SetVisible(false);
-            if (open) OpenView(null);
+            if (openNow) OpenView(null);
         }
 
-        /// <summary>打开；已打开时只更新参数并刷新一次。userData 为 null 时保留原参数。</summary>
+        /// <summary>打开；已打开时只更新参数并刷新一次，加载中只记下请求、加载完成后打开。userData 为 null 时保留原参数。</summary>
         internal void OpenView(object userData)
         {
             if (userData != null) _userData = userData;
@@ -196,12 +204,21 @@ namespace AlicizaX.UI.Runtime
                 case UIState.Closing:
                     BeginOpen();
                     break;
+                case UIState.Loading:
+                    _openOnLoaded = true;
+                    break;
             }
         }
 
         /// <param name="snap">关闭转场直接落到终态。</param>
+        /// <remarks>加载中只撤销打开请求，视图加载完成后保持关闭。</remarks>
         internal void CloseView(bool snap, bool destroy)
         {
+            if (_state == UIState.Loading)
+            {
+                _openOnLoaded = false;
+                return;
+            }
             if (_state == UIState.Closing) _destroyOnClosed |= destroy;
             if (_state is not (UIState.Opening or UIState.Opened)) return;
             _destroyOnClosed = destroy;

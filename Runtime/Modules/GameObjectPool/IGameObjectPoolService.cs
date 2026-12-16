@@ -8,6 +8,14 @@ namespace AlicizaX
     /// GameObject 对象池。所有 location 参数都是 <see cref="PoolKey"/>，可以直接传路径字符串；
     /// 高频调用点用 <see cref="Resolve"/> 预解析一次后缓存键。
     /// </summary>
+    /// <remarks>
+    /// 激活时机：Spawn 先设好 parent 与位姿再激活实例，未命中时新实例在池的失活暂存根下克隆，
+    /// Awake/OnEnable 只在挂到目标 parent 后发生一次。
+    /// 需要在激活前装配（换皮、填数据、挂子物体）时，把一个失活的节点当作装配根传给 parent：
+    /// 实例此时 activeSelf 为 true 但不在激活层级中，Awake/OnEnable 推迟（<see cref="IGameObjectPoolable.OnSpawn"/> 仍在 Spawn 返回前调用）；
+    /// 装配完后 SetParent 到真正的父节点（或激活装配根），实例只激活一次。
+    /// 不要先 Spawn 到激活的父节点再改数据——那会在装配前多跑一轮 OnEnable/Animator 重绑。
+    /// </remarks>
     public interface IGameObjectPoolService : IService
     {
         /// <summary>预解析路径，返回可长期缓存的键。路径未在 PoolConfig 中注册时返回的键在 Spawn 时会得到 null。</summary>

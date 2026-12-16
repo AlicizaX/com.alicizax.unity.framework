@@ -115,11 +115,10 @@ namespace AlicizaX.Resource.Tests
             Assert.That(loader.LiveHandles, Is.Zero, "空闲缓存在请求时立即释放");
             Assert.That(service.IsUnloadingUnusedAssets, Is.False);
             Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "从未 GC 过，回收一结束就 GC");
-            Assert.That(service.IsGCCollectPending, Is.False);
         }
 
         [Test]
-        public void RequestedCollectionWaitsForIntervalAndRunsOnce()
+        public void CollectionWithinTheMinimumIntervalIsSkipped()
         {
             var service = AddComponent(out _);
             var component = root.GetComponent<ResourceComponent>();
@@ -132,16 +131,25 @@ namespace AlicizaX.Resource.Tests
 
             service.ProcessFrame(110f);
             component.ForceUnloadUnusedAssets(true);
-            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "间隔内的请求推迟 GC");
-            Assert.That(service.IsGCCollectPending, Is.True);
-            service.ProcessFrame(120f);
-            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1));
-
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "间隔内的 Full 回收跳过 GC");
             service.ProcessFrame(130f);
-            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 2), "间隔满足后执行一次");
-            Assert.That(service.IsGCCollectPending, Is.False);
             service.ProcessFrame(200f);
-            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 2));
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "跳过的 GC 不在之后的任意帧补做");
+
+            component.ForceUnloadUnusedAssets(true);
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 2), "间隔满足后的 Full 回收照常 GC");
+        }
+
+        [Test]
+        public void PeriodicUnloadIsOffByDefault()
+        {
+            var service = AddComponent(out _);
+            Assert.That(root.GetComponent<ResourceComponent>().MaxUnloadUnusedAssetsInterval, Is.Zero);
+            Assert.That(service.UnloadUnusedAssetsInterval, Is.Zero);
+            service.ProcessFrame(1f);
+            service.ProcessFrame(100000f);
+            Assert.That(service.IsUnloadingUnusedAssets, Is.False);
+            Assert.That(service.UnloadUnusedAssetsElapsed, Is.EqualTo(99999f).Within(1e-3f), "没有发起周期回收");
         }
 
         [UnityTest]
@@ -182,6 +190,96 @@ namespace AlicizaX.Resource.Tests
             Assert.That(service.UnloadUnusedAssetsElapsed, Is.EqualTo(299f).Within(1e-3f));
             service.ProcessFrame(1300f);
             Assert.That(service.UnloadUnusedAssetsElapsed, Is.Zero, "到期发起一轮周期回收");
+        }
+
+        private static long YooTimeSlice =>
+            (long)typeof(YooAssets).Assembly.GetType("YooAsset.AsyncOperationSystem")
+                .GetProperty("MaxTimeSlice", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                .GetValue(null);
+
+        [Test]
+        public void LoadingBudgetScopesAreRefCountedAndRestoreTheEngineSettings()
+        {
+            ThreadPriority priority = Application.backgroundLoadingPriority;
+            int upload = QualitySettings.asyncUploadTimeSlice;
+            try
+            {
+                Application.backgroundLoadingPriority = ThreadPriority.BelowNormal;
+                QualitySettings.asyncUploadTimeSlice = 3;
+                var service = AddComponent(out _);
+                service.OperationTimeSlice = 12;
+                service.LoadingBudget = new ResourceLoadBudget(40, ThreadPriority.High, 9);
+                Assert.That(YooTimeSlice, Is.EqualTo(12));
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.BelowNormal), "稳态不改项目自己的设置");
+
+                ResourceLoadBudgetScope outer = service.EnterLoadingBudget();
+                ResourceLoadBudgetScope inner = ((IResourceService)service).EnterLoadingBudget();
+                Assert.That(service.IsLoadingBudgetActive, Is.True);
+                Assert.That(YooTimeSlice, Is.EqualTo(40));
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.High));
+                Assert.That(QualitySettings.asyncUploadTimeSlice, Is.EqualTo(9));
+
+                outer.Dispose();
+                outer.Dispose();
+                Assert.That(service.IsLoadingBudgetActive, Is.True, "重复 Dispose 不会退出别的作用域");
+                Assert.That(YooTimeSlice, Is.EqualTo(40));
+                service.OperationTimeSlice = 15;
+                Assert.That(YooTimeSlice, Is.EqualTo(40), "作用域内修改稳态值不影响当前预算");
+
+                inner.Dispose();
+                Assert.That(service.IsLoadingBudgetActive, Is.False);
+                Assert.That(YooTimeSlice, Is.EqualTo(15));
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.BelowNormal));
+                Assert.That(QualitySettings.asyncUploadTimeSlice, Is.EqualTo(3));
+            }
+            finally
+            {
+                Application.backgroundLoadingPriority = priority;
+                QualitySettings.asyncUploadTimeSlice = upload;
+            }
+        }
+
+        [Test]
+        public void ShutdownExitsOpenBudgetScopesAndLateDisposeIsHarmless()
+        {
+            ThreadPriority priority = Application.backgroundLoadingPriority;
+            try
+            {
+                Application.backgroundLoadingPriority = ThreadPriority.Low;
+                var service = AddComponent(out _);
+                ResourceLoadBudgetScope scope = service.EnterLoadingBudget();
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.High));
+                Object.DestroyImmediate(root.GetComponent<ResourceComponent>());
+                Assert.That(service.IsLoadingBudgetActive, Is.False);
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.Low));
+                Assert.That(YooTimeSlice, Is.EqualTo(ResourceLoadBudget.MinOperationTimeSlice));
+                scope.Dispose();
+                service.EnterLoadingBudget().Dispose();
+                Assert.That(service.IsLoadingBudgetActive, Is.False);
+                Assert.That(Application.backgroundLoadingPriority, Is.EqualTo(ThreadPriority.Low));
+            }
+            finally
+            {
+                Application.backgroundLoadingPriority = priority;
+            }
+        }
+
+        [Test]
+        public void BudgetsDefaultAndClampToTheRangesTheBackendsAccept()
+        {
+            var service = AddComponent(out _);
+            var component = root.GetComponent<ResourceComponent>();
+            Assert.That(component.OperationTimeSlice, Is.EqualTo(ResourceLoadBudget.MinOperationTimeSlice));
+            Assert.That(component.LoadingBudget, Is.EqualTo(ResourceLoadBudget.Default));
+            Assert.That(YooTimeSlice, Is.EqualTo(ResourceLoadBudget.MinOperationTimeSlice));
+
+            service.OperationTimeSlice = 1;
+            Assert.That(service.OperationTimeSlice, Is.EqualTo(10), "低于 YooAsset 下限时提前钳制，避免它告警");
+            Assert.That(YooTimeSlice, Is.EqualTo(10));
+            service.LoadingBudget = new ResourceLoadBudget(0, (ThreadPriority)3, 100);
+            Assert.That(service.LoadingBudget, Is.EqualTo(new ResourceLoadBudget(10, ThreadPriority.Normal, 33)));
+            component.LoadingBudget = new ResourceLoadBudget(5, ThreadPriority.Low, 0);
+            Assert.That(service.LoadingBudget, Is.EqualTo(new ResourceLoadBudget(10, ThreadPriority.Low, 1)));
         }
 
         [Test]
