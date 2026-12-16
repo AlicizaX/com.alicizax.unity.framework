@@ -194,13 +194,14 @@ namespace AlicizaX.UI.Tests
         UniTask<AssetLease<T>> IResourceService.LoadLeaseAsync<T>(string location, CancellationToken cancellationToken,
             string packageName) => throw new NotSupportedException();
 
+        UniTask IResourceService.UnloadUnusedAssetsAsync(ResourceUnloadLevel level, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         void IResourceService.UnloadUnusedAssets(bool releaseIdleAssets) => throw new NotSupportedException();
 
         void IResourceService.ForceUnloadAllAssets() => throw new NotSupportedException();
 
         void IResourceService.ForceUnloadUnusedAssets(bool performGCCollect) => throw new NotSupportedException();
-
-        void IResourceService.SetForceUnloadUnusedAssetsAction(Action<bool> action) => throw new NotSupportedException();
 
         void IResourceService.OnLowMemory() => throw new NotSupportedException();
     }

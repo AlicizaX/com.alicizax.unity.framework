@@ -39,7 +39,6 @@ namespace AlicizaX.Resource.Runtime
         private int _defaultPackageId;
         private string _applicableGameVersion;
         private int _internalResourceVersion;
-        private Action<bool> _forceUnloadUnusedAssetsAction;
 
         internal ResourceService()
         {
@@ -122,6 +121,7 @@ namespace AlicizaX.Resource.Runtime
             if (_cancelableWaiterCount > 0)
                 AbortCanceledWaiters();
             ReleaseExpiredIdleAssets();
+            TickUnload();
             ReleaseDestroyedOwnerScopes();
             _bindings.ReleaseDestroyedTargets();
         }
@@ -164,10 +164,9 @@ namespace AlicizaX.Resource.Runtime
             _state = ServiceState.Shutdown;
             LoadWaiter waiters = ReleaseAllResources();
             DisposeAllScopes();
-            _unloadUnusedAssetsOperations.Clear();
+            AbortUnloads();
             _unloadAllAssetsOperations.Clear();
             ClearAssetInfoCache();
-            _forceUnloadUnusedAssetsAction = null;
             foreach (KeyValuePair<string, ResourcePackage> pair in _packages)
             {
                 if (pair.Value is { InitializeStatus: EOperationStatus.Succeeded, PackageValid: true } package)

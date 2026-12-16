@@ -184,7 +184,10 @@ namespace AlicizaX.Scene.Runtime
             _scenes.Clear();
             _scenes[location] = handle;
             _mainLocation = location;
-            _resourceService.ForceUnloadUnusedAssets(false);
+            // 旧场景遗留的资源在返回前回收完：调用方 await 返回时清理已经结束，之后的预加载不会被延后的回收清掉，
+            // 回收本身也落在调用方的加载遮罩之内。场景此时已提交，回收阶段不阻止新的主场景切换，
+            // 被后来的切换取代也不取消这次等待（不传 lifetimeToken）。
+            await _resourceService.UnloadUnusedAssetsAsync(ResourceUnloadLevel.IdleAssets);
             return handle.SceneObject;
         }
 

@@ -214,7 +214,7 @@ namespace AlicizaX
             _warmup = pipeline;
             try
             {
-                Transform staging = _service.WarmupStagingRoot;
+                Transform staging = _service.StagingRoot;
                 float frameStart = Time.realtimeSinceStartup;
                 while (true)
                 {
@@ -230,7 +230,7 @@ namespace AlicizaX
                     {
                         if (instance != null)
                         {
-                            // 挂到激活的池节点下：Awake/OnEnable 在此执行，与同步实例化的时机一致。
+                            // 挂到激活的池节点下：Awake/OnEnable 在此执行，把首次激活的成本提前付在预热期间。
                             instance.transform.SetParent(_root, false);
                             ParkInactive(TrackInstance(instance), Time.unscaledTime);
                         }
@@ -588,10 +588,15 @@ namespace AlicizaX
                 return -1;
             }
 
-            return TrackInstance(UnityEngine.Object.Instantiate(_prefab, _root, false));
+            // 克隆到未激活的暂存节点：Awake/OnEnable 推迟到 SpawnCore 挂好父节点与位姿后的那一次激活，
+            // 不会先在池节点下激活、停用、再激活（带 Animator 的实例每次 OnEnable 都要 Rebind）。
+            return TrackInstance(UnityEngine.Object.Instantiate(_prefab, _service.StagingRoot, false));
         }
 
-        /// <summary>登记一个刚挂到池节点下的新实例：停用、挂句柄、收集回调组件。返回的槽位处于 Inactive，由调用方决定入空闲链表或直接借出。</summary>
+        /// <summary>
+        /// 登记一个新实例：停用、挂句柄、收集回调组件。返回的槽位处于 Inactive，由调用方决定入空闲链表或直接借出。
+        /// 实例可能在激活的池节点下（预热收编，Awake 已执行）或在未激活的暂存节点下（Spawn 未命中，此时停用不触发任何回调）。
+        /// </summary>
         private int TrackInstance(GameObject instance)
         {
 #if UNITY_EDITOR

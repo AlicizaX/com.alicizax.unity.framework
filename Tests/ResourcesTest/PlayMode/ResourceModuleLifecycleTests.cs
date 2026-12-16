@@ -3,6 +3,7 @@ using System.Collections;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using AlicizaX.Resource.Runtime;
+using Cysharp.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -102,38 +103,85 @@ namespace AlicizaX.Resource.Tests
         }
 
         [Test]
-        public void LowMemoryRequestsForcedUnloadAndCollection()
+        public void LowMemoryReleasesIdleAssetsAndCollects()
         {
-            var service = AddComponent(out _);
-            var component = root.GetComponent<ResourceComponent>();
-            var force = typeof(ResourceComponent).GetField("_forceUnloadUnusedAssets", BindingFlags.Instance | BindingFlags.NonPublic);
-            var collect = typeof(ResourceComponent).GetField("_performGCCollect", BindingFlags.Instance | BindingFlags.NonPublic);
+            var service = AddComponent(out var loader);
+            root.GetComponent<ResourceComponent>().UseSystemUnloadUnusedAssets = false;
+            service.LoadLease<TextAsset>("module").Dispose();
+            Assert.That(loader.LiveHandles, Is.EqualTo(1), "归还后进入空闲缓存");
+            int collections = GC.CollectionCount(GC.MaxGeneration);
             LogAssert.Expect(LogType.Warning, new Regex("Low memory"));
             service.OnLowMemory();
-            Assert.That(force.GetValue(component), Is.True);
-            Assert.That(collect.GetValue(component), Is.True);
+            Assert.That(loader.LiveHandles, Is.Zero, "空闲缓存在请求时立即释放");
+            Assert.That(service.IsUnloadingUnusedAssets, Is.False);
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "从未 GC 过，回收一结束就 GC");
+            Assert.That(service.IsGCCollectPending, Is.False);
         }
 
         [Test]
         public void RequestedCollectionWaitsForIntervalAndRunsOnce()
         {
-            var component = root.AddComponent<ResourceComponent>();
+            var service = AddComponent(out _);
+            var component = root.GetComponent<ResourceComponent>();
             component.UseSystemUnloadUnusedAssets = false;
-            var elapsed = typeof(ResourceComponent).GetField("_lastGCCollectElapseSeconds", BindingFlags.Instance | BindingFlags.NonPublic);
-            var pending = typeof(ResourceComponent).GetField("_performGCCollect", BindingFlags.Instance | BindingFlags.NonPublic);
-            var update = typeof(ResourceComponent).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic);
-            elapsed.SetValue(component, 0f);
-            component.ForceUnloadUnusedAssets(true);
+            service.MinGCCollectInterval = 30f;
+            service.ProcessFrame(100f);
             int collections = GC.CollectionCount(GC.MaxGeneration);
-            update.Invoke(component, null);
-            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections));
-            Assert.That(pending.GetValue(component), Is.True);
-            elapsed.SetValue(component, float.MaxValue);
-            update.Invoke(component, null);
+            component.ForceUnloadUnusedAssets(true);
             Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1));
-            Assert.That(pending.GetValue(component), Is.False);
-            update.Invoke(component, null);
+
+            service.ProcessFrame(110f);
+            component.ForceUnloadUnusedAssets(true);
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1), "间隔内的请求推迟 GC");
+            Assert.That(service.IsGCCollectPending, Is.True);
+            service.ProcessFrame(120f);
             Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 1));
+
+            service.ProcessFrame(130f);
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 2), "间隔满足后执行一次");
+            Assert.That(service.IsGCCollectPending, Is.False);
+            service.ProcessFrame(200f);
+            Assert.That(GC.CollectionCount(GC.MaxGeneration), Is.EqualTo(collections + 2));
+        }
+
+        [UnityTest]
+        public IEnumerator UnloadRequestsDuringAPassJoinTheNextPass()
+        {
+            var service = AddComponent(out var loader);
+            service.ProcessFrame(Time.unscaledTime);
+            UniTask full = service.UnloadUnusedAssetsAsync(ResourceUnloadLevel.Full);
+            Assert.That(service.IsUnloadingUnusedAssets, Is.True, "Full 要等 Resources.UnloadUnusedAssets 完成");
+
+            service.LoadLease<TextAsset>("module").Dispose();
+            UniTask first = service.UnloadUnusedAssetsAsync();
+            UniTask second = service.UnloadUnusedAssetsAsync();
+            Assert.That(loader.LiveHandles, Is.Zero, "空闲缓存在请求时立即释放，不等进行中的那一轮");
+            Assert.That(first.Status, Is.EqualTo(UniTaskStatus.Pending), "进行中那一轮发起时这份资源还没释放，必须等下一轮");
+            Assert.That(second.Status, Is.EqualTo(UniTaskStatus.Pending));
+
+            for (int frame = 0; frame < 600 && full.Status == UniTaskStatus.Pending; frame++)
+            {
+                yield return null;
+                service.ProcessFrame(Time.unscaledTime);
+            }
+
+            Assert.That(full.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(first.Status, Is.EqualTo(UniTaskStatus.Succeeded), "并入的下一轮紧接着发起并完成");
+            Assert.That(second.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(service.IsUnloadingUnusedAssets, Is.False);
+        }
+
+        [Test]
+        public void PeriodicUnloadStartsCountingFromTheFirstFrame()
+        {
+            var service = AddComponent(out _);
+            service.UnloadUnusedAssetsInterval = 300f;
+            service.ProcessFrame(1000f);
+            Assert.That(service.UnloadUnusedAssetsElapsed, Is.Zero, "服务创建前流逝的时间不计入周期");
+            service.ProcessFrame(1299f);
+            Assert.That(service.UnloadUnusedAssetsElapsed, Is.EqualTo(299f).Within(1e-3f));
+            service.ProcessFrame(1300f);
+            Assert.That(service.UnloadUnusedAssetsElapsed, Is.Zero, "到期发起一轮周期回收");
         }
 
         [Test]

@@ -15,18 +15,6 @@ namespace AlicizaX.Resource.Runtime
 
         private ResourceService _resourceService;
 
-        private bool _forceUnloadUnusedAssets = false;
-
-        private bool _forceSystemUnloadUnusedAssets = false;
-
-        private bool _performGCCollect = false;
-
-        private AsyncOperation _asyncOperation = null;
-
-        private float _lastUnloadUnusedAssetsOperationElapseSeconds = 0f;
-
-        private float _lastGCCollectElapseSeconds = float.MaxValue;
-
         [SerializeField] private float maxUnloadUnusedAssetsInterval = 300f;
 
         [SerializeField] private bool useSystemUnloadUnusedAssets = true;
@@ -75,20 +63,30 @@ namespace AlicizaX.Resource.Runtime
 
         public int InternalResourceVersion => _resourceService.InternalResourceVersion;
 
+        /// <summary>周期回收无引用资源包的间隔（秒）；不大于 0 表示关闭周期回收。</summary>
         public float MaxUnloadUnusedAssetsInterval
         {
             get => maxUnloadUnusedAssetsInterval;
-            set => maxUnloadUnusedAssetsInterval = value;
+            set
+            {
+                maxUnloadUnusedAssetsInterval = value;
+                if (_resourceService != null) _resourceService.UnloadUnusedAssetsInterval = value;
+            }
         }
 
 
         public bool UseSystemUnloadUnusedAssets
         {
             get => useSystemUnloadUnusedAssets;
-            set => useSystemUnloadUnusedAssets = value;
+            set
+            {
+                useSystemUnloadUnusedAssets = value;
+                if (_resourceService != null) _resourceService.UseSystemUnloadUnusedAssets = value;
+            }
         }
 
-        public float LastUnloadUnusedAssetsOperationElapseSeconds => _lastUnloadUnusedAssetsOperationElapseSeconds;
+        public float LastUnloadUnusedAssetsOperationElapseSeconds =>
+            _resourceService != null ? _resourceService.UnloadUnusedAssetsElapsed : 0f;
 
         [SerializeField] private float idleAssetExpireTime = 60f;
         [SerializeField] private int idleAssetCapacity = 256;
@@ -145,7 +143,9 @@ namespace AlicizaX.Resource.Runtime
             _resourceService.IdleAssetExpireTime = idleAssetExpireTime;
             _resourceService.IdleAssetCapacity = idleAssetCapacity;
             _resourceService.IdleReleaseCountPerTick = expireProcessCountPerFrame;
-            _resourceService.SetForceUnloadUnusedAssetsAction(ForceUnloadUnusedAssets);
+            _resourceService.UnloadUnusedAssetsInterval = maxUnloadUnusedAssetsInterval;
+            _resourceService.UseSystemUnloadUnusedAssets = useSystemUnloadUnusedAssets;
+            _resourceService.MinGCCollectInterval = minGCCollectInterval;
             Log.Info("ResourceModule Run Mode {0}", _playMode);
         }
 
@@ -158,45 +158,10 @@ namespace AlicizaX.Resource.Runtime
 
         #region 释放资源
 
+        /// <summary>不等待的回收：true 为 Full（含 Resources.UnloadUnusedAssets 与 GC），false 为 IdleAssets。需要等待用 IResourceService.UnloadUnusedAssetsAsync。</summary>
         public void ForceUnloadUnusedAssets(bool performGCCollect)
         {
-            _forceUnloadUnusedAssets = true;
-            if (performGCCollect)
-            {
-                _performGCCollect = true;
-                _forceSystemUnloadUnusedAssets = true;
-            }
-        }
-
-
-        private void Update()
-        {
-            _lastUnloadUnusedAssetsOperationElapseSeconds += Time.unscaledDeltaTime;
-            _lastGCCollectElapseSeconds += Time.unscaledDeltaTime;
-            if (_asyncOperation == null &&
-                (_forceUnloadUnusedAssets || _lastUnloadUnusedAssetsOperationElapseSeconds >= maxUnloadUnusedAssetsInterval))
-            {
-                bool releaseIdleAssets = _forceUnloadUnusedAssets;
-                bool useSystemUnload = _forceSystemUnloadUnusedAssets && useSystemUnloadUnusedAssets;
-                _forceUnloadUnusedAssets = false;
-                _forceSystemUnloadUnusedAssets = false;
-                _lastUnloadUnusedAssetsOperationElapseSeconds = 0f;
-                _resourceService.UnloadUnusedAssets(releaseIdleAssets);
-                _asyncOperation = useSystemUnload ? Resources.UnloadUnusedAssets() : null;
-            }
-
-            if (_asyncOperation is { isDone: true })
-            {
-                _asyncOperation = null;
-            }
-
-            if (_asyncOperation == null && _performGCCollect && _lastGCCollectElapseSeconds >= minGCCollectInterval)
-            {
-                Log.Info("GC.Collect...");
-                _performGCCollect = false;
-                _lastGCCollectElapseSeconds = 0f;
-                GC.Collect();
-            }
+            _resourceService.ForceUnloadUnusedAssets(performGCCollect);
         }
 
         private void OnLowMemory()

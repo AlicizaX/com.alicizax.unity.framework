@@ -16,6 +16,8 @@ namespace AlicizaX.Scene.Runtime
         /// <summary>
         /// 加载主场景（<c>LoadSceneMode.Single</c>，会关闭所有现有场景）。
         /// <para>该 location 已是当前主场景时直接返回现有场景，不做重复加载；需要重载请用 <see cref="ReloadMainAsync"/>。</para>
+        /// <para>返回前已回收旧场景遗留的资源（等价于 await <c>IResourceService.UnloadUnusedAssetsAsync(ResourceUnloadLevel.IdleAssets)</c>）：
+        /// await 返回后发起的预加载不会再被延后的回收清掉。场景在回收开始前已提交（<see cref="MainScene"/> 已切换），回收阶段不阻止新的主场景切换。</para>
         /// </summary>
         /// <param name="location">YooAsset 资源定位地址。</param>
         /// <param name="progress">
@@ -30,6 +32,7 @@ namespace AlicizaX.Scene.Runtime
 
         /// <summary>
         /// 强制重新加载主场景，即使它已经是当前主场景。
+        /// <para>与 <see cref="LoadMainAsync"/> 相同，返回前已回收旧场景遗留的资源。</para>
         /// </summary>
         /// <param name="location">YooAsset 资源定位地址。</param>
         /// <param name="progress">加载进度，语义同 <see cref="LoadMainAsync"/>。</param>

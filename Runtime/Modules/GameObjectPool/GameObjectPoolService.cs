@@ -34,7 +34,7 @@ namespace AlicizaX
         private PoolCompiledCatalog _catalog = PoolCompiledCatalog.Empty();
         private Transform[] _groupRoots = new Transform[4];
         private int _groupRootCount;
-        private Transform _warmupStagingRoot;
+        private Transform _stagingRoot;
         private MaintenanceNode[] _maintenanceHeap = new MaintenanceNode[8];
         private int[] _duePools = new int[8];
         private int _maintenanceCount;
@@ -392,22 +392,22 @@ namespace AlicizaX
         }
 
         /// <summary>
-        /// 预热异步实例化的落点。节点保持未激活：新实例在这里不执行 Awake/OnEnable、不参与渲染，
-        /// 直到被所属池收编时挂到池节点下。名字用圆括号，避免与 "[分组]" 节点重名。
+        /// 新克隆的落点（预热的异步实例化与 Spawn 未命中时的同步实例化共用）。节点保持未激活：
+        /// 新实例在这里不执行 Awake/OnEnable、不参与渲染，直到被挂到目标节点下。名字用圆括号，避免与 "[分组]" 节点重名。
         /// </summary>
-        internal Transform WarmupStagingRoot
+        internal Transform StagingRoot
         {
             get
             {
-                if (_warmupStagingRoot == null)
+                if (_stagingRoot == null)
                 {
-                    var staging = new GameObject("(Warmup Staging)");
+                    var staging = new GameObject("(Staging)");
                     staging.SetActive(false);
-                    _warmupStagingRoot = staging.transform;
-                    _warmupStagingRoot.SetParent(_containerRoot, false);
+                    _stagingRoot = staging.transform;
+                    _stagingRoot.SetParent(_containerRoot, false);
                 }
 
-                return _warmupStagingRoot;
+                return _stagingRoot;
             }
         }
 
@@ -451,10 +451,10 @@ namespace AlicizaX
             _poolByRequestedLocation.Clear();
             _unregisteredWarned.Clear();
             ClearGroupRoots();
-            if (_warmupStagingRoot != null)
+            if (_stagingRoot != null)
             {
-                _warmupStagingRoot.gameObject.SafeDestroySelf();
-                _warmupStagingRoot = null;
+                _stagingRoot.gameObject.SafeDestroySelf();
+                _stagingRoot = null;
             }
 
             ReleaseDebugSnapshots();

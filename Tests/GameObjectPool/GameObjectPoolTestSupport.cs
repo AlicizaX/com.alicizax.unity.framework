@@ -491,7 +491,7 @@ namespace AlicizaX.GameObjectPool.Tests
         /// <summary>预热暂存节点下还未收编（或未销毁）的克隆数。</summary>
         internal int StagedCount()
         {
-            Transform staging = Read<Transform>(Service, "_warmupStagingRoot");
+            Transform staging = Read<Transform>(Service, "_stagingRoot");
             return staging == null ? 0 : staging.childCount;
         }
 

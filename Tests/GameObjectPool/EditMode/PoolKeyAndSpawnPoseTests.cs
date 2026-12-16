@@ -114,6 +114,27 @@ namespace AlicizaX.GameObjectPool.Tests
         }
 
         [Test]
+        public void MissSpawnActivatesExactlyOnceAtTheTargetPose()
+        {
+            GameObject prefab = Prefab("fx/hit", poolable: true);
+            // 测试用的 Prefab 是激活的场景对象，AddComponent 时自己已经 OnEnable 过一次；计数是序列化字段，会被克隆带过去。
+            prefab.AddComponent<EnablePoseProbe>().Enables = 0;
+            Catalog(Entry("fx/hit"));
+            var parent = Keep(new GameObject("pose-parent")).transform;
+            var position = new Vector3(3f, -2f, 7f);
+
+            GameObject instance = Service.Spawn("fx/hit", position, Quaternion.identity, parent);
+
+            var enableProbe = instance.GetComponent<EnablePoseProbe>();
+            Assert.That(enableProbe.Enables, Is.EqualTo(1), "未命中时只应激活一次：不能先在池节点下激活、停用再激活。");
+            Assert.That(Vector3.Distance(enableProbe.PositionAtEnable, position), Is.LessThan(1e-4f),
+                "首次激活时必须已经处在目标位置。");
+            Assert.That(instance.transform.parent, Is.EqualTo(parent));
+            Assert.That(StagedCount(), Is.Zero, "借出的实例不能留在暂存节点下。");
+            Service.Despawn(instance);
+        }
+
+        [Test]
         public void SpawnWithoutPoseRestoresThePrefabLocalPose()
         {
             GameObject prefab = Prefab("fx/hit");
