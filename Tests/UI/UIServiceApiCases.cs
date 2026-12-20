@@ -55,6 +55,19 @@ namespace AlicizaX.UI.Tests
         }
 
         [Test]
+        public void SystemLayerStaysAboveTopWhenTopOpensLast()
+        {
+            UIFixture.RegisterWindow<UISecondWindow>(UICacheTime.None, false, UILayer.System);
+            UIFixture.RegisterWindow<UIThirdWindow>(UICacheTime.None, false, UILayer.Top);
+            UISecondWindow system = _fixture.Service.ShowUISync<UISecondWindow>();
+            UIThirdWindow top = _fixture.Service.ShowUISync<UIThirdWindow>();
+            Assert.That(system.Holder.transform.parent, Is.SameAs(_fixture.Service.GetLayer(UILayer.System)));
+            Assert.That(SortingOrder(system), Is.GreaterThan(SortingOrder(top)));
+            Assert.That(_fixture.Service.TryGetTopVisibleHolder(null, out UIHolderObjectBase holder), Is.True);
+            Assert.That(holder, Is.SameAs(system.Holder));
+        }
+
+        [Test]
         public void TopVisibleHolderPrefersHigherLayersThenTheTopmostAndSkipsClosing()
         {
             UIProbeWindow probe = _fixture.Open();

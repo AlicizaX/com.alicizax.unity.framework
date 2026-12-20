@@ -12,7 +12,7 @@ namespace AlicizaX.UI.Runtime
 
         private const int UI_ROOT_OFFSET = 1000;
 
-        internal const int LayerCount = (int)UILayer.Top + 1;
+        internal const int LayerCount = (int)UILayer.System + 1;
         internal const int WindowsPerLayerLimit = 200;
         internal const int WINDOW_DEEP = 20;
         internal const int LAYER_DEEP = WindowsPerLayerLimit * WINDOW_DEEP;
