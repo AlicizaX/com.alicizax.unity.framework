@@ -80,6 +80,21 @@ namespace AlicizaX.Audio.Tests
         }
 
         [Test]
+        public void ListenerCanBeBoundAndClearedAfterInitialization()
+        {
+            using var f = new AudioFixture(initialize: false);
+            var service = new AudioService(f.Groups, null, f.Root.transform, f.Mixer, f.Config);
+            IAudioService audio = AppServices.Register<IAudioService>(service);
+            Assert.That(service.ListenerTransform, Is.Null);
+
+            audio.SetListener(f.Listener);
+            Assert.That(service.ListenerTransform, Is.SameAs(f.Listener.transform));
+            audio.SetListener(null);
+            Assert.That(service.ListenerTransform, Is.Null);
+            Assert.That(f.Listener.enabled, Is.True);
+        }
+
+        [Test]
         public void ConstructionRejectsInvalidArgumentsBeforeCreatingAnyState()
         {
             using var f = new AudioFixture();
@@ -91,7 +106,6 @@ namespace AlicizaX.Audio.Tests
             var missing = new AudioGroupConfig[f.Groups.Length - 1];
             Array.Copy(f.Groups, missing, missing.Length);
             Assert.Throws<GameFrameworkException>(() => new AudioService(f.Groups, f.Listener, f.Root.transform, null, f.Config));
-            Assert.Throws<GameFrameworkException>(() => new AudioService(f.Groups, null, f.Root.transform, f.Mixer, f.Config));
             Assert.Throws<GameFrameworkException>(() => new AudioService(f.Groups, f.Listener, null, f.Mixer, f.Config));
             Assert.Throws<GameFrameworkException>(() => new AudioService(null, f.Listener, f.Root.transform, f.Mixer, f.Config));
             Assert.Throws<GameFrameworkException>(() => new AudioService(Array.Empty<AudioGroupConfig>(), f.Listener, f.Root.transform, f.Mixer, f.Config));

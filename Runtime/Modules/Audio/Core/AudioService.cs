@@ -20,7 +20,7 @@ namespace AlicizaX.Audio.Runtime
         private readonly AudioClipCache _cache;
         private readonly AudioMasterBus _master;
         private readonly AudioMixer _audioMixer;
-        private readonly AudioListener _listener;
+        private AudioListener _listener;
         private readonly Transform _instanceRoot;
         private readonly AudioCapabilities _caps;
         private readonly AudioPlatform _platform;
@@ -49,11 +49,6 @@ namespace AlicizaX.Audio.Runtime
             if (audioMixer == null)
             {
                 throw new GameFrameworkException("AudioMixer is not assigned. Please assign an AudioMixer in the inspector.");
-            }
-
-            if (listener == null)
-            {
-                throw new GameFrameworkException("AudioListener is not assigned. Please assign an AudioListener in the inspector.");
             }
 
             if (instanceRoot == null)
@@ -173,6 +168,12 @@ namespace AlicizaX.Audio.Runtime
             }
 
             return _categories[index];
+        }
+
+        public void SetListener(AudioListener listener)
+        {
+            AudioDiagnostics.AssertMainThread(_mainThreadId);
+            _listener = listener;
         }
 
         public bool TryPlay(in AudioPlayDesc desc, out AudioHandle handle, out AudioPlayError error)

@@ -1,5 +1,6 @@
 using System.Threading;
 using Cysharp.Threading.Tasks;
+using UnityEngine;
 
 namespace AlicizaX.Audio.Runtime
 {
@@ -14,6 +15,9 @@ namespace AlicizaX.Audio.Runtime
 
         /// <summary>Master 总线，对应 <c>AudioListener.volume</c> 与 <c>AudioListener.pause</c>。</summary>
         IAudioBus Master { get; }
+
+        /// <summary>设置遮挡检测和距离触发使用的监听器，传 null 解除绑定。不会启用或禁用组件。</summary>
+        void SetListener(AudioListener listener);
 
         IAudioBus Bus(AudioType type);
 
