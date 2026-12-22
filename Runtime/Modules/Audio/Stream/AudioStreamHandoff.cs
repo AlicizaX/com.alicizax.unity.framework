@@ -20,7 +20,9 @@ namespace AlicizaX.Audio.Runtime
         private readonly float[] _scratch = new float[ChunkFrames];
         private IntPtr _ring;
         private IAudioStream _reader;
-        private IAudioStream _endedReader;
+        private int _nextSession;
+        private int _activeSession;
+        private int _endedSession;
         private int _reading;
         private int _readSeq;
         private int _outputRate;
@@ -31,15 +33,27 @@ namespace AlicizaX.Audio.Runtime
             set => Volatile.Write(ref _outputRate, value);
         }
 
+        internal int ActiveSession => Volatile.Read(ref _activeSession);
+
         internal void Attach(AudioRingHeader* ring)
         {
             Interlocked.Exchange(ref _ring, (IntPtr)ring);
         }
 
-        internal void Attach(IAudioStream reader)
+        internal int Attach(IAudioStream reader)
         {
-            Volatile.Write(ref _endedReader, null);
+            int session = ++_nextSession;
+            if (session == 0)
+            {
+                session = ++_nextSession;
+            }
+
+            // 先归零会话号再切换流引用，最后发布新会话号，与音频线程的 s1 == s2 检查构成无锁撕裂防护
+            Interlocked.Exchange(ref _activeSession, 0);
+            Volatile.Write(ref _endedSession, 0);
             Interlocked.Exchange(ref _reader, reader);
+            Volatile.Write(ref _activeSession, session);
+            return session;
         }
 
         /// <summary>
@@ -49,8 +63,9 @@ namespace AlicizaX.Audio.Runtime
         internal bool Detach(out int seq)
         {
             Interlocked.Exchange(ref _ring, IntPtr.Zero);
+            Interlocked.Exchange(ref _activeSession, 0);
             Interlocked.Exchange(ref _reader, null);
-            Interlocked.Exchange(ref _endedReader, null);
+            Volatile.Write(ref _endedSession, 0);
             // 先取序号再读 _reading，否则会漏掉恰好在两次读取之间结束的那次读取
             seq = Volatile.Read(ref _readSeq);
             return Volatile.Read(ref _reading) != 0;
@@ -64,7 +79,13 @@ namespace AlicizaX.Audio.Runtime
 
         internal bool HasEnded(IAudioStream reader)
         {
-            return reader != null && ReferenceEquals(Volatile.Read(ref _endedReader), reader);
+            if (reader == null)
+            {
+                return false;
+            }
+
+            int active = Volatile.Read(ref _activeSession);
+            return active != 0 && Volatile.Read(ref _endedSession) == active;
         }
 
         /// <summary>Filter 后端：把单声道流乘到全 1 载波上，音量、声像与 3D 衰减已由 Unity 作用于载波。断流时输出静音。</summary>
@@ -74,7 +95,7 @@ namespace AlicizaX.Audio.Runtime
             try
             {
                 var ring = (AudioRingHeader*)Volatile.Read(ref _ring);
-                IAudioStream reader = Volatile.Read(ref _reader);
+                IAudioStream reader = SnapshotReader(out int session);
                 if (ring == null && reader == null)
                 {
                     Array.Clear(data, 0, data.Length);
@@ -88,7 +109,7 @@ namespace AlicizaX.Audio.Runtime
                     for (int offset = 0; offset < frames; offset += ChunkFrames)
                     {
                         int count = frames - offset < ChunkFrames ? frames - offset : ChunkFrames;
-                        RenderChunk(ring, reader, scratch, count, rate);
+                        RenderChunk(ring, reader, session, scratch, count, rate);
                         for (int frame = 0, i = offset * channels; frame < count; frame++)
                         {
                             float sample = scratch[frame];
@@ -107,14 +128,14 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        /// <summary>Generator 后端的托管回调：输出单声道样本，断流时输出静音。</summary>
+        /// <summary>Generator 后端的托管回调及确定性测试入口：输出单声道样本，断流时输出静音。</summary>
         internal void Render(float* destination, int frames)
         {
             Interlocked.Exchange(ref _reading, 1);
             try
             {
                 var ring = (AudioRingHeader*)Volatile.Read(ref _ring);
-                IAudioStream reader = Volatile.Read(ref _reader);
+                IAudioStream reader = SnapshotReader(out int session);
                 int rate = Volatile.Read(ref _outputRate);
                 for (int offset = 0; offset < frames; offset += ChunkFrames)
                 {
@@ -125,7 +146,7 @@ namespace AlicizaX.Audio.Runtime
                         continue;
                     }
 
-                    RenderChunk(ring, reader, destination + offset, count, rate);
+                    RenderChunk(ring, reader, session, destination + offset, count, rate);
                 }
             }
             finally
@@ -135,17 +156,49 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        private void RenderChunk(AudioRingHeader* ring, IAudioStream reader, float* destination, int count, int rate)
+        /// <summary>Generator 托管回调按整次 Process 执行一次 Dekker 握手，并校验会话号防止旧实例读取新流。</summary>
+        internal void BeginManagedCallback(int expectedSession, out IAudioStream reader, out int rate)
         {
-            if (ring != null)
+            Interlocked.Exchange(ref _reading, 1);
+            if (expectedSession != 0 && Volatile.Read(ref _activeSession) == expectedSession)
             {
-                AudioRing.Render(ring, destination, count, rate);
-                return;
+                IAudioStream candidate = Volatile.Read(ref _reader);
+                reader = Volatile.Read(ref _activeSession) == expectedSession ? candidate : null;
+            }
+            else
+            {
+                reader = null;
             }
 
+            rate = Volatile.Read(ref _outputRate);
+        }
+
+        private IAudioStream SnapshotReader(out int session)
+        {
+            int s1 = Volatile.Read(ref _activeSession);
+            if (s1 == 0)
+            {
+                session = 0;
+                return null;
+            }
+
+            IAudioStream candidate = Volatile.Read(ref _reader);
+            int s2 = Volatile.Read(ref _activeSession);
+            if (candidate == null || s1 != s2)
+            {
+                session = 0;
+                return null;
+            }
+
+            session = s1;
+            return candidate;
+        }
+
+        internal void ReadManagedChunk(IAudioStream reader, int session, float* destination, int count, int rate)
+        {
             var samples = new Span<float>(destination, count);
             samples.Clear();
-            if (ReferenceEquals(Volatile.Read(ref _endedReader), reader))
+            if (reader == null || session == 0 || Volatile.Read(ref _endedSession) == session)
             {
                 return;
             }
@@ -163,11 +216,35 @@ namespace AlicizaX.Audio.Runtime
 
             if (!alive)
             {
-                // 写入后再确认流仍挂着：若主线程已在此期间断开，撤回这次写入，否则流对象会一直被引用
-                Interlocked.Exchange(ref _endedReader, reader);
-                if (!ReferenceEquals(Volatile.Read(ref _reader), reader))
+                MarkSessionEnded(session);
+            }
+        }
+
+        internal void EndManagedCallback()
+        {
+            Interlocked.Increment(ref _readSeq);
+            Volatile.Write(ref _reading, 0);
+        }
+
+        private void RenderChunk(AudioRingHeader* ring, IAudioStream reader, int session, float* destination, int count, int rate)
+        {
+            if (ring != null)
+            {
+                AudioRing.Render(ring, destination, count, rate);
+                return;
+            }
+
+            ReadManagedChunk(reader, session, destination, count, rate);
+        }
+
+        private void MarkSessionEnded(int session)
+        {
+            while (Volatile.Read(ref _activeSession) == session)
+            {
+                int current = Volatile.Read(ref _endedSession);
+                if (current == session || Interlocked.CompareExchange(ref _endedSession, session, current) == current)
                 {
-                    Interlocked.CompareExchange(ref _endedReader, null, reader);
+                    return;
                 }
             }
         }

@@ -307,5 +307,77 @@ namespace AlicizaX.Audio.Tests
             f.CheckIdle();
             f.CheckOwnership();
         }
+
+        [UnityTest]
+        public IEnumerator StreamVoiceRecyclesBetweenBufferAndManagedCallbackWithoutLeaks()
+        {
+            RequireStreams();
+            using var f = new AudioFixture(streams: 1);
+            using var buffer = new AudioStreamBuffer(16000, prebufferMs: 0, smoothUnderrun: true);
+            buffer.Write(new float[1600]);
+
+            AudioHandle ringFirst = f.Play(AudioPlayDesc.Stream(AudioType.Voice, buffer));
+            var voiceSource = f.Source(ringFirst);
+            Assert.That(f.IsPlaying(ringFirst), Is.True);
+            Assert.That(f.Audio.Stop(ringFirst), Is.True);
+            yield return null;
+            f.Tick();
+
+            var managed = new ConstantStream { Value = 0.25f };
+            AudioHandle callbackHandle = f.Play(AudioPlayDesc.Stream(AudioType.Voice, managed));
+            Assert.That(f.Source(callbackHandle), Is.SameAs(voiceSource), "same pooled stream voice is reused for managed callback");
+            Assert.That(f.IsPlaying(callbackHandle), Is.True);
+            Assert.That(f.Audio.Stop(callbackHandle), Is.True);
+            yield return null;
+            f.Tick();
+
+            AudioHandle ringSecond = f.Play(AudioPlayDesc.Stream(AudioType.Voice, buffer));
+            Assert.That(f.Source(ringSecond), Is.SameAs(voiceSource), "same pooled stream voice switches back to ring buffer");
+            Assert.That(f.IsPlaying(ringSecond), Is.True);
+            Assert.That(f.Audio.Stop(ringSecond), Is.True);
+            yield return null;
+            f.Tick();
+
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [UnityTest]
+        public IEnumerator RapidStreamVoiceStealingBetweenBuffersAndCallbacksStaysClean()
+        {
+            RequireStreams();
+            using var f = new AudioFixture(streams: 1);
+            using var ring1 = new AudioStreamBuffer(16000, prebufferMs: 0, smoothUnderrun: true);
+            using var ring2 = new AudioStreamBuffer(16000, prebufferMs: 0, smoothUnderrun: true);
+            ring1.Write(new float[1600]);
+            ring2.Write(new float[1600]);
+            var cb1 = new ConstantStream { Value = 0.25f };
+            var cb2 = new ConstantStream { Value = 0.5f };
+
+            // 同帧高频抢占切换：ring1 -> ring2 -> cb1 -> cb2 -> ring1，验证无跨会话污染、无泄漏
+            AudioHandle h1 = f.Play(AudioPlayDesc.Stream(AudioType.Voice, ring1));
+            AudioHandle h2 = f.Play(AudioPlayDesc.Stream(AudioType.Voice, ring2));
+            Assert.That(f.IsPlaying(h1), Is.False);
+            Assert.That(f.IsPlaying(h2), Is.True);
+
+            AudioHandle h3 = f.Play(AudioPlayDesc.Stream(AudioType.Voice, cb1));
+            AudioHandle h4 = f.Play(AudioPlayDesc.Stream(AudioType.Voice, cb2));
+            Assert.That(f.IsPlaying(h3), Is.False);
+            Assert.That(f.IsPlaying(h4), Is.True);
+
+            f.Audio.Stop(h4);
+            yield return null;
+            f.Tick();
+
+            // 停止释放后可再次安全复用原缓冲
+            AudioHandle h5 = f.Play(AudioPlayDesc.Stream(AudioType.Voice, ring1));
+            Assert.That(f.IsPlaying(h5), Is.True);
+            f.Audio.Stop(h5);
+            yield return null;
+            f.Tick();
+
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
     }
 }

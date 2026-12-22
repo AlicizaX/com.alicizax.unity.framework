@@ -1,4 +1,5 @@
 #if !UNITY_WEBGL && (!ALICIZAX_AUDIO_GENERATOR || ALICIZAX_AUDIO_FORCE_FILTER)
+using System;
 using UnityEngine;
 
 namespace AlicizaX.Audio.Runtime
@@ -21,6 +22,7 @@ namespace AlicizaX.Audio.Runtime
         internal static AudioStreamPort Create(AudioSource source, AudioClip carrier, AudioPlatform platform)
         {
             AudioStreamPort port = source.gameObject.AddComponent<AudioStreamPort>();
+            port._source = source;
             port._platform = platform;
             source.clip = carrier;
             source.loop = true;
@@ -31,9 +33,26 @@ namespace AlicizaX.Audio.Runtime
         /// <summary>音频线程调用；测试也直接调用以验证交接。</summary>
         internal void Process(float[] data, int channels) => _handoff.Process(data, channels);
 
-        internal bool HasReadEnded(int seq) => _handoff.HasReadEnded(seq);
+        internal bool HasReadEnded(IntPtr token, int seq) => _handoff.HasReadEnded(seq);
 
-        internal void OnAudioReset(int outputSampleRate) => _handoff.OutputRate = outputSampleRate;
+        internal static void ReleaseDetachToken(IntPtr token)
+        {
+        }
+
+        internal void OnAudioReset(int outputSampleRate, AudioClip carrier)
+        {
+            _handoff.OutputRate = outputSampleRate;
+            RebindCarrier(carrier);
+        }
+
+        internal void RebindCarrier(AudioClip carrier)
+        {
+            if (carrier != null && _source != null && _source.clip != carrier)
+            {
+                _source.clip = carrier;
+                _source.loop = true;
+            }
+        }
 
         // 空闲期间切换过设备时收不到恢复通知，所以每次挂流都重新取一次输出采样率
         private void AttachBackend(AudioRingHeader* ring)
@@ -48,7 +67,11 @@ namespace AlicizaX.Audio.Runtime
             _handoff.Attach(reader);
         }
 
-        private bool DetachBackend(out int seq) => _handoff.Detach(out seq);
+        private bool DetachBackend(out IntPtr releaseToken, out int seq)
+        {
+            releaseToken = IntPtr.Zero;
+            return _handoff.Detach(out seq);
+        }
 
         private bool HasReaderEnded(IAudioStream reader) => _handoff.HasEnded(reader);
 

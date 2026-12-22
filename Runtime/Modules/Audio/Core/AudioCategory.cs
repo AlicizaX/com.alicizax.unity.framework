@@ -35,6 +35,7 @@ namespace AlicizaX.Audio.Runtime
             "Audio Category - Ambient"
         };
 
+        private readonly AudioService _service;
         private readonly AudioMixer _mixer;
         private readonly string _volumeParameter;
         private AudioRamp _volume;
@@ -45,6 +46,7 @@ namespace AlicizaX.Audio.Runtime
         internal AudioCategory(AudioService service, AudioGroupConfig config, AudioMixer mixer, Transform serviceRoot,
             int globalIndexOffset, int streamCount)
         {
+            _service = service;
             _mixer = mixer;
             Config = config;
             Type = config.AudioType;
@@ -128,14 +130,17 @@ namespace AlicizaX.Audio.Runtime
             get => _paused;
             set
             {
-                if (_paused == value)
+                if (_paused == value || _service.Disposed)
                 {
                     return;
                 }
 
+                _service.DrainPendingAudioResetIfNeeded();
                 _paused = value;
-                ClipPool.SetBusPaused(value);
-                StreamPool?.SetBusPaused(value);
+                double dspNow = _service.Platform.DspTime;
+                ClipPool.SetBusPaused(value, dspNow);
+                StreamPool?.SetBusPaused(value, dspNow);
+                _service.FlushEndSignals();
             }
         }
 
@@ -150,6 +155,12 @@ namespace AlicizaX.Audio.Runtime
 
         public void StopAll(AudioFade fade = default)
         {
+            StopAllInternal(fade);
+            _service.FlushEndSignals();
+        }
+
+        internal void StopAllInternal(AudioFade fade)
+        {
             ClipPool.StopAll(fade);
             StreamPool?.StopAll(fade);
         }
@@ -162,27 +173,54 @@ namespace AlicizaX.Audio.Runtime
 
         internal AudioVoicePool PoolFor(bool stream) => stream ? StreamPool : ClipPool;
 
-        internal void Update(float deltaTime, float now, double dspNow, Transform listener)
+        internal void Update(float deltaTime, float now, double dspNow, uint tickSequence, Transform listener)
         {
             if (!_paused && _volume.Advance(deltaTime))
             {
                 ApplyMixerVolume();
             }
 
-            ClipPool.Update(deltaTime, now, dspNow, listener);
-            StreamPool?.Update(deltaTime, now, dspNow, listener);
+            ClipPool.Update(deltaTime, now, dspNow, tickSequence, listener);
+            StreamPool?.Update(deltaTime, now, dspNow, tickSequence, listener);
         }
 
-        internal void ShiftTime(double seconds)
+        internal void SetMasterPaused(bool paused, double dspNow)
         {
-            ClipPool.ShiftTime(seconds);
-            StreamPool?.ShiftTime(seconds);
+            ClipPool.SetMasterPaused(paused, dspNow);
+            StreamPool?.SetMasterPaused(paused, dspNow);
         }
 
-        internal void OnAudioReset(double dspNow, int sampleRate)
+        internal void RebaseClock(double delta)
         {
-            ClipPool.OnAudioReset(dspNow, sampleRate);
-            StreamPool?.OnAudioReset(dspNow, sampleRate);
+            ClipPool.RebaseClock(delta);
+            StreamPool?.RebaseClock(delta);
+        }
+
+        /// <summary>音频设备重置后强制将当前逻辑音量/静音重新写入 AudioMixer。</summary>
+        internal void ReapplyMixerVolume()
+        {
+            ApplyMixerVolume();
+        }
+
+        internal void RebindStreamCarrier(AudioClip carrier)
+        {
+            StreamPool?.RebindStreamCarrier(carrier);
+        }
+
+        internal bool HasActivePlayingVoice()
+        {
+            if (!_enabled || _paused)
+            {
+                return false;
+            }
+
+            return ClipPool.HasActivePlayingVoice() || (StreamPool != null && StreamPool.HasActivePlayingVoice());
+        }
+
+        internal void OnAudioReset(double dspNow, int sampleRate, uint tickSequence, AudioClip streamCarrier)
+        {
+            ClipPool.OnAudioReset(dspNow, sampleRate, tickSequence, streamCarrier);
+            StreamPool?.OnAudioReset(dspNow, sampleRate, tickSequence, streamCarrier);
         }
 
         internal bool TryGetAgent(int index, out AudioAgent agent)

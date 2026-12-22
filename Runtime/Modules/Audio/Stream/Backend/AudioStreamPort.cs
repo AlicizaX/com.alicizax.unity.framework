@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using UnityEngine;
 
@@ -16,13 +17,12 @@ namespace AlicizaX.Audio.Runtime
     [DisallowMultipleComponent]
     internal sealed unsafe partial class AudioStreamPort : MonoBehaviour
     {
+        // 宿主声源缓存，供后端在切换流类型或设备重置后重绑 carrier/generator
+        private AudioSource _source;
+
         // 当前持有的流。持有环形缓冲时同时占有一个引用计数与 Consuming 标志。
         private AudioRingHeader* _attachedRing;
         private IAudioStream _attachedReader;
-
-        // 延迟释放队列中引用本端口的条目数，归零后才能释放后端的原生状态
-        private int _pendingReleases;
-        private bool _destroyed;
 
         internal bool IsAttached => _attachedRing != null || _attachedReader != null;
 
@@ -48,7 +48,7 @@ namespace AlicizaX.Audio.Runtime
             AttachBackend(reader);
         }
 
-        /// <summary>主线程调用，不阻塞。仍有读取在进行时，环形缓冲交给 <paramref name="releaseQueue"/> 延迟释放。</summary>
+        /// <summary>主线程调用，不阻塞。仍有读取在进行时，环形缓冲与交接槽令牌一并交给 <paramref name="releaseQueue"/> 延迟释放。</summary>
         internal void Detach(AudioStreamReleaseQueue releaseQueue)
         {
             if (!IsAttached)
@@ -59,41 +59,41 @@ namespace AlicizaX.Audio.Runtime
             AudioRingHeader* ring = _attachedRing;
             _attachedRing = null;
             _attachedReader = null;
-            bool reading = DetachBackend(out int seq);
+            bool reading = DetachBackend(out IntPtr releaseToken, out int seq);
             if (ring == null)
             {
+                if (releaseToken != IntPtr.Zero)
+                {
+                    ReleaseDetachToken(releaseToken);
+                }
+
                 return;
             }
 
             if (reading && releaseQueue != null)
             {
-                _pendingReleases++;
-                releaseQueue.Add(this, ring, seq);
+                releaseQueue.Add(this, releaseToken, ring, seq);
             }
             else if (!reading)
             {
                 AudioRing.ReleaseConsumerAndRef(ring);
+                if (releaseToken != IntPtr.Zero)
+                {
+                    ReleaseDetachToken(releaseToken);
+                }
             }
-        }
-
-        /// <summary>延迟释放队列已释放本端口的一个环形缓冲。</summary>
-        internal void OnDeferredReleaseDone()
-        {
-            if (--_pendingReleases == 0 && _destroyed)
+            else if (releaseToken != IntPtr.Zero)
             {
-                ReleaseBackend();
+                // OnDestroy 兜底且读取仍在进行：放弃 ring 以免 UAF，仍释放主线程对交接槽的引用（随实例销毁回收）
+                ReleaseDetachToken(releaseToken);
             }
         }
 
         private void OnDestroy()
         {
-            // 正常情况下销毁前已 Detach；若读取仍在进行，放弃这块环形缓冲而不冒险释放
+            // 正常情况下销毁前已 Detach；交接槽与延迟释放队列完全解耦，此处可无条件释放后端资源，避免超时泄漏
             Detach(null);
-            _destroyed = true;
-            if (_pendingReleases == 0)
-            {
-                ReleaseBackend();
-            }
+            ReleaseBackend();
         }
     }
 }

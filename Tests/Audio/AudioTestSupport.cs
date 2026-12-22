@@ -32,9 +32,19 @@ namespace AlicizaX.Audio.Tests
         public bool Gated;
         public bool OutputRunning = true;
         public bool MobileOutput;
+        public bool EditorPaused;
+        public bool AppActive = true;
+        public bool ResetOutputResult = true;
         public int Stops;
         public int Starts;
+        public int OutputResetAttempts;
         public int RealtimeReads;
+        public Action OnTryResetOutput;
+        public AudioDataLoadState? ClipLoadStateOverride;
+        public AudioClipLoadType? ClipLoadTypeOverride;
+        public bool ClipLoadAudioDataResult = true;
+        public int ClipLoadAudioDataCalls;
+        public Func<AudioClip, bool> OnLoadClipAudioData;
 
         internal override double DspTime => Dsp;
 
@@ -51,9 +61,25 @@ namespace AlicizaX.Audio.Tests
         internal override int OutputSampleRate => SampleRate;
         internal override bool GatesOutput => Gated;
         internal override bool HasMobileOutput => MobileOutput;
+        internal override bool IsEditorPaused => EditorPaused;
+        internal override bool IsAppActive => AppActive;
         internal override bool IsOutputRunning() => OutputRunning;
         internal override void StopMobileOutput() => Stops++;
         internal override void StartMobileOutput() => Starts++;
+        internal override bool TryResetOutput()
+        {
+            OutputResetAttempts++;
+            OnTryResetOutput?.Invoke();
+            return ResetOutputResult;
+        }
+
+        internal override AudioDataLoadState GetClipLoadState(AudioClip clip) => ClipLoadStateOverride ?? clip.loadState;
+        internal override AudioClipLoadType GetClipLoadType(AudioClip clip) => ClipLoadTypeOverride ?? clip.loadType;
+        internal override bool LoadClipAudioData(AudioClip clip)
+        {
+            ClipLoadAudioDataCalls++;
+            return OnLoadClipAudioData != null ? OnLoadClipAudioData(clip) : ClipLoadAudioDataResult;
+        }
 
         /// <summary>推进时间；<paramref name="dspRunning"/> 为 false 时模拟挂起，dspTime 不动。</summary>
         public void Advance(float seconds, bool dspRunning = true)

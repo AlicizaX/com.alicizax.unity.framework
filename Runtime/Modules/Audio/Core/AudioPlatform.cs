@@ -76,6 +76,22 @@ namespace AlicizaX.Audio.Runtime
         /// <summary>能否开关移动端的音频输出线程。</summary>
         internal virtual bool HasMobileOutput => NativeMobileOutput;
 
+        /// <summary>Unity 编辑器是否处于暂停态（暂停时 dspTime 停止推进，不应触发输出卡死恢复）。</summary>
+        internal virtual bool IsEditorPaused
+        {
+            get
+            {
+#if UNITY_EDITOR
+                return UnityEditor.EditorApplication.isPaused;
+#else
+                return false;
+#endif
+            }
+        }
+
+        /// <summary>应用当前是否处于允许音频运行的活跃态（失焦且未开启后台运行时由系统暂停输出）。</summary>
+        internal virtual bool IsAppActive => Application.isFocused || Application.runInBackground;
+
         /// <summary>音频输出是否在运行，以 dspTime 是否前进为准。每帧调用一次。</summary>
         internal virtual bool IsOutputRunning()
         {
@@ -89,6 +105,25 @@ namespace AlicizaX.Audio.Runtime
             _lastDsp = dsp;
             return now - _lastDspAdvance <= OutputStallSeconds;
         }
+
+        /// <summary>尝试重新应用当前音频配置以恢复静默卡死的底层输出设备。</summary>
+        internal virtual bool TryResetOutput()
+        {
+#if UNITY_WEBGL
+            return false;
+#else
+            return AudioSettings.Reset(AudioSettings.GetConfiguration());
+#endif
+        }
+
+        /// <summary>读取 AudioClip 加载状态（仅恢复路径调用；测试可通过重写确定性覆盖 Streaming 重载状态机）。</summary>
+        internal virtual AudioDataLoadState GetClipLoadState(AudioClip clip) => clip.loadState;
+
+        /// <summary>读取 AudioClip 加载类型（仅恢复路径调用）。</summary>
+        internal virtual AudioClipLoadType GetClipLoadType(AudioClip clip) => clip.loadType;
+
+        /// <summary>触发 AudioClip 音频数据加载（仅恢复路径调用）。</summary>
+        internal virtual bool LoadClipAudioData(AudioClip clip) => clip.LoadAudioData();
 
         internal virtual void StopMobileOutput()
         {

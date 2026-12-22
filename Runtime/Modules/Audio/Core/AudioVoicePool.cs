@@ -74,11 +74,11 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        internal void Update(float deltaTime, float now, double dspNow, Transform listener)
+        internal void Update(float deltaTime, float now, double dspNow, uint tickSequence, Transform listener)
         {
             for (int i = _activeCount - 1; i >= 0; i--)
             {
-                _agents[i].Update(deltaTime, now, dspNow, listener);
+                _agents[i].Update(deltaTime, now, dspNow, tickSequence, listener);
             }
         }
 
@@ -90,27 +90,58 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        internal void SetBusPaused(bool paused)
+        internal void SetBusPaused(bool paused, double dspNow)
         {
             for (int i = _activeCount - 1; i >= 0; i--)
             {
-                _agents[i].SetPausedByBus(paused);
+                _agents[i].SetPausedByBus(paused, dspNow);
             }
         }
 
-        internal void ShiftTime(double seconds)
+        internal void SetMasterPaused(bool paused, double dspNow)
         {
             for (int i = _activeCount - 1; i >= 0; i--)
             {
-                _agents[i].ShiftTime(seconds);
+                _agents[i].SetPausedByMaster(paused, dspNow);
             }
         }
 
-        internal void OnAudioReset(double dspNow, int sampleRate)
+        internal void RebaseClock(double delta)
         {
             for (int i = _activeCount - 1; i >= 0; i--)
             {
-                _agents[i].OnAudioReset(dspNow, sampleRate);
+                _agents[i].RebaseClock(delta);
+            }
+        }
+
+        /// <summary>重绑全部已创建的流声源（含空闲预热声源）的载波 clip，防止旧载波销毁后残留空引用。</summary>
+        internal void RebindStreamCarrier(AudioClip carrier)
+        {
+            for (int i = 0; i < _createdCount; i++)
+            {
+                _agents[i].RebindStreamCarrier(carrier);
+            }
+        }
+
+        internal bool HasActivePlayingVoice()
+        {
+            for (int i = 0; i < _activeCount; i++)
+            {
+                AudioAgent agent = _agents[i];
+                if (agent.State != AudioAgentRuntimeState.Free && agent.State != AudioAgentRuntimeState.Loading && !agent.Paused)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal void OnAudioReset(double dspNow, int sampleRate, uint tickSequence, AudioClip streamCarrier)
+        {
+            for (int i = _activeCount - 1; i >= 0; i--)
+            {
+                _agents[i].OnAudioReset(dspNow, sampleRate, tickSequence, streamCarrier);
             }
         }
 

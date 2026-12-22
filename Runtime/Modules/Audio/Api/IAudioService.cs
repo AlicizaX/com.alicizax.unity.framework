@@ -19,6 +19,9 @@ namespace AlicizaX.Audio.Runtime
         /// <summary>设置遮挡检测和距离触发使用的监听器，传 null 解除绑定。不会启用或禁用组件。</summary>
         void SetListener(AudioListener listener);
 
+        /// <summary>设置音频输出自动恢复看门狗的外部门控，传 null 移除门控。</summary>
+        void SetOutputResetGuard(IAudioOutputResetGuard guard);
+
         IAudioBus Bus(AudioType type);
 
         bool TryPlay(in AudioPlayDesc desc, out AudioHandle handle, out AudioPlayError error);
@@ -29,6 +32,12 @@ namespace AlicizaX.Audio.Runtime
         bool SetVolume(AudioHandle handle, float volume, float fadeSeconds = 0f);
 
         bool SetPaused(AudioHandle handle, bool paused);
+
+        /// <summary>
+        /// 原地更新正在播放声源的跟随目标与本地偏移，不中断音频或重新占用声源；
+        /// 句柄失效或 <paramref name="target"/> 为 null 时返回 false。
+        /// </summary>
+        bool SetFollowTarget(AudioHandle handle, Transform target, Vector3 offset = default);
 
         AudioPlaybackState GetState(AudioHandle handle);
 

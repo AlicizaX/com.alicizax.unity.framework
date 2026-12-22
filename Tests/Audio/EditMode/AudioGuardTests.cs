@@ -73,6 +73,10 @@ namespace AlicizaX.Audio.Tests
                 "UNITY_WEBGL", "ALICIZAX_AUDIO_GENERATOR", "ALICIZAX_AUDIO_FORCE_FILTER", "ALICIZAX_AUDIO_GENERATOR_6000_7",
                 "ALICIZAX_BURST", "ALICIZAX_BURST_BUILTIN", "ALICIZAX_AUDIO_DISABLE_BURST", "ALICIZAX_AUDIO_REALTIME_BURST"
             },
+            ["Stream/Backend/AudioStreamCallbackGenerator.cs"] = new[]
+            {
+                "UNITY_WEBGL", "ALICIZAX_AUDIO_GENERATOR", "ALICIZAX_AUDIO_FORCE_FILTER", "ALICIZAX_AUDIO_GENERATOR_6000_7"
+            },
             ["Api/AudioPlayDesc.cs"] = new[] { "ALICIZAX_AUDIO_RESOURCE" },
             ["Components/AudioComponent.cs"] = new[] { "UNITY_EDITOR" },
         };
@@ -82,11 +86,13 @@ namespace AlicizaX.Audio.Tests
             "DEVELOPMENT_BUILD", "UNITY_STANDALONE", "Activator.CreateInstance", "Type.GetType", "MakeGenericType", "GetMethod(", "GetField(", ".Invoke("
         };
 
-        // 时钟与输出采样率只能经 AudioPlatform 读取，测试注入的平台才能覆盖全部时间判断
+        // 时钟、应用活跃态与输出重置只能经 AudioPlatform 访问，测试注入的平台才能覆盖全部环境分支
         private const string PlatformFile = "Core/AudioPlatform.cs";
         private static readonly string[] PlatformTokens =
         {
-            "AudioSettings.dspTime", "AudioSettings.outputSampleRate", "Time.realtimeSinceStartup", "Time.unscaledDeltaTime"
+            "AudioSettings.dspTime", "AudioSettings.outputSampleRate", "AudioSettings.Reset",
+            "Time.realtimeSinceStartup", "Time.unscaledDeltaTime",
+            "Application.isFocused", "Application.runInBackground", "EditorApplication.isPaused"
         };
 
         private static readonly Regex Directive = new Regex(@"^\s*#\s*(if|elif|else|endif|define)\b(.*)$");

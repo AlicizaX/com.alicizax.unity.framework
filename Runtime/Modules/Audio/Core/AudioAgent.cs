@@ -16,6 +16,9 @@ namespace AlicizaX.Audio.Runtime
     internal sealed unsafe class AudioAgent
     {
         internal const float DefaultFadeOutSeconds = 0.15f;
+        private const double OneShotMinRemainingSeconds = 0.05d;
+        private const float OneShotMinResumeLengthSeconds = 0.25f;
+        private const byte MaxLoopReloadAttempts = 3;
         private const string ClipSourceObjectName = "AudioSource";
         private const string StreamSourceObjectName = "AudioStreamSource";
 
@@ -42,6 +45,7 @@ namespace AlicizaX.Audio.Runtime
         private bool _loop;
         private bool _pausedSelf;
         private bool _pausedByBus;
+        private bool _pausedByMaster;
         private ulong _handle;
         private AudioRamp _volume;
         private AudioRamp _envelope;
@@ -54,6 +58,11 @@ namespace AlicizaX.Audio.Runtime
         private double _pausedDsp;
         private double _pausedTotal;
         private double _lastRestartDsp;
+        private uint _lastRestartTick;
+        private bool _resetWhilePaused;
+        private int _pausedSamplePosition;
+        private bool _pendingRestartAfterLoad;
+        private byte _reloadAttempts;
         private AudioSignal _endHead;
         private AudioSignal _endTail;
 
@@ -86,7 +95,8 @@ namespace AlicizaX.Audio.Runtime
         internal AudioAgentRuntimeState State => _state;
         internal int PlaybackPriority => _playbackPriority;
         internal AudioVoiceKind Kind => _kind;
-        internal bool Paused => _pausedSelf || _pausedByBus;
+        internal bool Paused => _pausedSelf || _pausedByBus || _pausedByMaster;
+        private bool LocalPaused => _pausedSelf || _pausedByBus;
         internal AudioCategory Category => _category;
 
         // 供测试与调试面板读取
@@ -141,9 +151,15 @@ namespace AlicizaX.Audio.Runtime
             _pitch = _kind == AudioVoiceKind.Stream ? 1f : pitch;
             _pausedSelf = false;
             _pausedByBus = startPaused;
+            _pausedByMaster = _service.MasterPaused;
             _pausedTotal = 0d;
             _endDsp = double.PositiveInfinity;
             _lastRestartDsp = double.NegativeInfinity;
+            _lastRestartTick = 0U;
+            _resetWhilePaused = false;
+            _pausedSamplePosition = 0;
+            _pendingRestartAfterLoad = false;
+            _reloadAttempts = 0;
             _nextOcclusionCheckTime = 0f;
             _playbackPriority = playbackPriority;
 
@@ -200,7 +216,7 @@ namespace AlicizaX.Audio.Runtime
         internal void Stop(AudioFade fade)
         {
             float seconds = fade.Resolve(_fadeOutSeconds);
-            if (seconds <= 0f || _state == AudioAgentRuntimeState.Loading || _envelope.Value <= 0f || Paused || _service.MasterPaused)
+            if (seconds <= 0f || _state == AudioAgentRuntimeState.Loading || _envelope.Value <= 0f || Paused)
             {
                 // 暂停期间淡变冻结，淡出无法完成，直接停止
                 StopImmediate(true);
@@ -227,37 +243,107 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        internal void SetPausedSelf(bool paused)
+        internal void SetPausedSelf(bool paused, double dspNow)
         {
-            bool wasPaused = Paused;
+            bool wasLocal = LocalPaused;
+            bool wasEffective = Paused;
             _pausedSelf = paused;
-            ApplyPauseTransition(wasPaused);
+            ApplyPauseTransition(wasLocal, wasEffective, dspNow);
         }
 
-        internal void SetPausedByBus(bool paused)
+        internal void SetPausedByBus(bool paused, double dspNow)
         {
-            bool wasPaused = Paused;
+            bool wasLocal = LocalPaused;
+            bool wasEffective = Paused;
             _pausedByBus = paused;
-            ApplyPauseTransition(wasPaused);
+            ApplyPauseTransition(wasLocal, wasEffective, dspNow);
+        }
+
+        internal void SetPausedByMaster(bool paused, double dspNow)
+        {
+            bool wasLocal = LocalPaused;
+            bool wasEffective = Paused;
+            _pausedByMaster = paused;
+            ApplyPauseTransition(wasLocal, wasEffective, dspNow);
         }
 
         /// <summary>
-        /// Master 暂停期间 dspTime 照常前进，恢复时顺延未自行暂停的声源。
-        /// 自行暂停的声源在自身恢复时按完整暂停时长顺延，这里不重复计算。
+        /// 原地更新跟随目标与本地偏移，保持当前声源和流持续播放；
+        /// 允许目标暂时处于非激活态并在同帧随后激活，下一帧 Update 按常规跟随规则检查活跃性。
         /// </summary>
-        internal void ShiftTime(double seconds)
+        internal bool SetFollowTarget(Transform target, Vector3 offset)
         {
-            if (_state == AudioAgentRuntimeState.Free || _state == AudioAgentRuntimeState.Loading || Paused)
+            if (_state == AudioAgentRuntimeState.Free || _source == null || target == null)
+            {
+                return false;
+            }
+
+            if (!_spatial)
+            {
+                _spatial = true;
+                AudioGroupConfig config = _category.Config;
+                SetRolloff(config.RolloffMode);
+                SetMinDistance(config.MinDistance);
+                SetMaxDistance(config.MaxDistance);
+                SetSpatialBlend(config.SpatialBlend);
+            }
+
+            _follow = true;
+            _followTarget = target;
+            _followOffset = offset;
+            _nextOcclusionCheckTime = 0f;
+            if (_transform != null)
+            {
+                _transform.position = target.TransformPoint(offset);
+            }
+
+            return true;
+        }
+
+        internal void RebindStreamCarrier(AudioClip carrier)
+        {
+            if (_kind == AudioVoiceKind.Stream && _port != null)
+            {
+                _port.RebindCarrier(carrier);
+            }
+        }
+
+        /// <summary>
+        /// 音频设备重置导致 dspTime 基准跳变时平移全部时间戳（包含暂停中的声源），不污染累计暂停时长。
+        /// </summary>
+        internal void RebaseClock(double delta)
+        {
+            if (_state == AudioAgentRuntimeState.Free || _state == AudioAgentRuntimeState.Loading)
             {
                 return;
             }
 
-            _endDsp += seconds;
-            _pausedTotal += seconds;
+            _startDsp += delta;
+            if (!double.IsPositiveInfinity(_endDsp))
+            {
+                _endDsp += delta;
+            }
+
+            if (Paused)
+            {
+                _pausedDsp += delta;
+            }
+
+            if (!double.IsNegativeInfinity(_lastRestartDsp))
+            {
+                _lastRestartDsp += delta;
+            }
         }
 
-        internal void Update(float deltaTime, float now, double dspNow, Transform listener)
+        internal void Update(float deltaTime, float now, double dspNow, uint tickSequence, Transform listener)
         {
+            if (_source == null)
+            {
+                // 宿主被外部销毁：先于跟随位置写入立即回收，下次播放时重建
+                StopImmediate(true);
+                return;
+            }
+
             if (_follow)
             {
                 if (_followTarget == null || !_followTarget.gameObject.activeInHierarchy)
@@ -274,13 +360,6 @@ namespace AlicizaX.Audio.Runtime
                 return;
             }
 
-            if (_source == null)
-            {
-                // 宿主被外部销毁：回收，下次播放时重建
-                StopImmediate(true);
-                return;
-            }
-
             if (_kind == AudioVoiceKind.Stream)
             {
                 if (_port.Ended)
@@ -294,15 +373,22 @@ namespace AlicizaX.Audio.Runtime
                     _service.Diagnostics.ReportRealtimeFallback();
                 }
 
-                if (!CheckContinuousVoice(dspNow))
+                if (!CheckContinuousVoice(dspNow, tickSequence))
                 {
                     return;
                 }
             }
             else if (_payload == AudioPayloadKind.Resource)
             {
-                // AudioResource 时长未知，每帧检查
-                if (!IsSourcePlaying())
+                // 循环 AudioResource 走连续声源恢复；非循环时长未知，每帧检查
+                if (_loop)
+                {
+                    if (!CheckContinuousVoice(dspNow, tickSequence))
+                    {
+                        return;
+                    }
+                }
+                else if (!IsSourcePlaying())
                 {
                     StopImmediate(true);
                     return;
@@ -316,7 +402,7 @@ namespace AlicizaX.Audio.Runtime
             }
             else if (_loop)
             {
-                if (!CheckContinuousVoice(dspNow))
+                if (!CheckContinuousVoice(dspNow, tickSequence))
                 {
                     return;
                 }
@@ -357,31 +443,60 @@ namespace AlicizaX.Audio.Runtime
         }
 
         /// <summary>
-        /// 设备切换或出声门控解除后的恢复。先检查 isPlaying，声源仍在播放时不做处理。
+        /// 设备切换或出声门控解除后的恢复。
+        /// 暂停中的声源仅打标等待解除暂停时重启；正在播放的先检查 isPlaying，仍在播放时不做重复启动。
         /// </summary>
-        internal void OnAudioReset(double dspNow, int sampleRate)
+        internal void OnAudioReset(double dspNow, int sampleRate, uint tickSequence, AudioClip streamCarrier)
         {
-            if (_state == AudioAgentRuntimeState.Free || _state == AudioAgentRuntimeState.Loading || Paused || _source == null)
+            if (_state == AudioAgentRuntimeState.Free || _state == AudioAgentRuntimeState.Loading || _source == null)
             {
+                return;
+            }
+
+            if (Paused)
+            {
+                _resetWhilePaused = true;
+                if (_kind == AudioVoiceKind.Stream && _port != null)
+                {
+                    _port.OnAudioReset(sampleRate, streamCarrier);
+                }
+
                 return;
             }
 
             if (IsSourcePlaying())
             {
+                if (_kind == AudioVoiceKind.Stream && _port != null)
+                {
+                    _port.OnAudioReset(sampleRate, streamCarrier);
+                }
+
                 return;
             }
 
-            Restart(dspNow, sampleRate);
+            _lastRestartDsp = dspNow;
+            _lastRestartTick = tickSequence;
+            Restart(dspNow, sampleRate, streamCarrier, usePausedPosition: false);
         }
 
         /// <summary>
-        /// 循环音和流每帧检查一次 isPlaying。宿主被外部禁用时回收；宿主仍启用却没在播放，
+        /// 循环音、循环 AudioResource 和流每帧检查一次 isPlaying。宿主被外部禁用时回收；宿主仍启用却没在播放，
         /// 说明声源被系统停掉且没有收到设备变化事件，按 <see cref="OnAudioReset"/> 的方式续播。
         /// 出声门控期间不检查，由门控解除时统一恢复。返回 false 表示已回收。
         /// </summary>
-        private bool CheckContinuousVoice(double dspNow)
+        private bool CheckContinuousVoice(double dspNow, uint tickSequence)
         {
-            if (_service.OutputSuspended || IsSourcePlaying())
+            if (_service.OutputSuspended)
+            {
+                return true;
+            }
+
+            if (_pendingRestartAfterLoad)
+            {
+                return PollPendingLoopReload(dspNow, tickSequence);
+            }
+
+            if (IsSourcePlaying())
             {
                 return true;
             }
@@ -392,35 +507,188 @@ namespace AlicizaX.Audio.Runtime
                 return false;
             }
 
+            // 同帧已由 OnAudioReset 处理，跳过同帧二次重启
+            if (_lastRestartTick == tickSequence)
+            {
+                return true;
+            }
+
             // dspTime 不前进（输出设备不可用）时不重试，避免每帧调用 Play()
             if (dspNow > _lastRestartDsp)
             {
                 _lastRestartDsp = dspNow;
-                Restart(dspNow, _service.Platform.OutputSampleRate);
+                _lastRestartTick = tickSequence;
+                Restart(dspNow, _service.Platform.OutputSampleRate, _service.StreamCarrier, usePausedPosition: false);
             }
 
             return true;
         }
 
-        private void Restart(double dspNow, int sampleRate)
+        private bool PollPendingLoopReload(double dspNow, uint tickSequence)
         {
+            if (_playingClip == null)
+            {
+                StopImmediate(true);
+                return false;
+            }
+
+            AudioDataLoadState loadState = _service.Platform.GetClipLoadState(_playingClip);
+            if (loadState == AudioDataLoadState.Loading)
+            {
+                return true;
+            }
+
+            if (loadState == AudioDataLoadState.Failed)
+            {
+                StopImmediate(true);
+                return false;
+            }
+
+            if (loadState == AudioDataLoadState.Unloaded)
+            {
+                if (dspNow <= _lastRestartDsp)
+                {
+                    return true;
+                }
+
+                _lastRestartDsp = dspNow;
+                _lastRestartTick = tickSequence;
+                if (_reloadAttempts >= MaxLoopReloadAttempts)
+                {
+                    StopImmediate(true);
+                    return false;
+                }
+
+                // 即使单次 LoadAudioData 返回 false（例如设备切换瞬态期），也按 3 次重试配额等待下次 dsp 推进重试
+                _reloadAttempts++;
+                _service.Platform.LoadClipAudioData(_playingClip);
+                return true;
+            }
+
+            _pendingRestartAfterLoad = false;
+            _reloadAttempts = 0;
+            if (!_source.isActiveAndEnabled)
+            {
+                StopImmediate(true);
+                return false;
+            }
+
+            _lastRestartDsp = dspNow;
+            _lastRestartTick = tickSequence;
+            _source.timeSamples = ClampClipSamplePosition(_playingClip, EstimateLoopPosition(dspNow));
+            _source.Play();
+            _service.Diagnostics.CountRecoverPlay();
+            return true;
+        }
+
+        private void Restart(double dspNow, int sampleRate, AudioClip streamCarrier, bool usePausedPosition)
+        {
+            if (_source == null || !_source.isActiveAndEnabled)
+            {
+                StopImmediate(true);
+                return;
+            }
+
             if (_kind == AudioVoiceKind.Stream)
             {
-                _port.OnAudioReset(sampleRate);
+                _port.OnAudioReset(sampleRate, streamCarrier);
                 _source.Play();
                 _service.Diagnostics.CountRecoverPlay();
                 return;
             }
 
-            if (_loop && _playingClip != null)
+            if (_payload == AudioPayloadKind.Resource)
             {
-                // BGM 从原来的位置续播
-                _source.timeSamples = EstimateLoopPosition(dspNow);
-                _source.Play();
-                _service.Diagnostics.CountRecoverPlay();
+                if (_loop)
+                {
+                    _source.Play();
+                    _service.Diagnostics.CountRecoverPlay();
+                }
+                else
+                {
+                    StopImmediate(true);
+                }
+
+                return;
             }
 
-            // 一次性音效不续播，过了预计结束时间后按正常流程回收
+            if (_loop)
+            {
+                RestartLoopClip(dspNow, usePausedPosition);
+                return;
+            }
+
+            // 非循环一次性音效：已临近结束、正在淡出、流式加载、未加载或长度过短时立即回收，避免僵尸槽位；
+            // 其余中长已加载音效（>= 0.25s）从原进度无缝续播（容忍亚毫秒级反向抖动并夹到 0）。
+            AudioClip clip = _playingClip;
+            if (clip == null
+                || _state == AudioAgentRuntimeState.FadingOut
+                || _service.Platform.GetClipLoadType(clip) == AudioClipLoadType.Streaming
+                || _service.Platform.GetClipLoadState(clip) != AudioDataLoadState.Loaded
+                || clip.length < OneShotMinResumeLengthSeconds
+                || dspNow >= _endDsp - OneShotMinRemainingSeconds
+                || dspNow < _startDsp + AudioService.ClockJumpBackwardThreshold)
+            {
+                StopImmediate(true);
+                return;
+            }
+
+            int samplePos = usePausedPosition
+                ? ResolvePausedSamplePosition(clip, dspNow)
+                : EstimateOneShotPosition(dspNow, clip);
+            if (samplePos >= clip.samples - 1)
+            {
+                StopImmediate(true);
+                return;
+            }
+
+            _source.timeSamples = ClampClipSamplePosition(clip, samplePos);
+            _source.Play();
+            _service.Diagnostics.CountRecoverPlay();
+        }
+
+        private void RestartLoopClip(double dspNow, bool usePausedPosition)
+        {
+            AudioClip clip = _playingClip;
+            if (clip == null)
+            {
+                StopImmediate(true);
+                return;
+            }
+
+            AudioDataLoadState loadState = _service.Platform.GetClipLoadState(clip);
+            if (loadState != AudioDataLoadState.Loaded)
+            {
+                if (loadState == AudioDataLoadState.Failed)
+                {
+                    StopImmediate(true);
+                    return;
+                }
+
+                if (loadState == AudioDataLoadState.Unloaded)
+                {
+                    if (_reloadAttempts >= MaxLoopReloadAttempts)
+                    {
+                        StopImmediate(true);
+                        return;
+                    }
+
+                    _reloadAttempts++;
+                    _service.Platform.LoadClipAudioData(clip);
+                }
+
+                _pendingRestartAfterLoad = true;
+                return;
+            }
+
+            _pendingRestartAfterLoad = false;
+            _reloadAttempts = 0;
+            int samplePos = usePausedPosition
+                ? ResolvePausedSamplePosition(clip, dspNow)
+                : EstimateLoopPosition(dspNow);
+            _source.timeSamples = ClampClipSamplePosition(clip, samplePos);
+            _source.Play();
+            _service.Diagnostics.CountRecoverPlay();
         }
 
         /// <summary>((dspNow - start - pausedTotal) × pitch × frequency) mod samples。</summary>
@@ -441,6 +709,45 @@ namespace AlicizaX.Audio.Runtime
 
             double position = elapsed * _pitch * clip.frequency;
             return (int)(position % samples);
+        }
+
+        private int EstimateOneShotPosition(double dspNow, AudioClip clip)
+        {
+            int samples = clip.samples;
+            if (samples <= 0)
+            {
+                return 0;
+            }
+
+            double elapsed = dspNow - _startDsp - _pausedTotal;
+            if (elapsed <= 0d)
+            {
+                return 0;
+            }
+
+            double position = elapsed * _pitch * clip.frequency;
+            return position >= samples ? samples : (int)position;
+        }
+
+        private int ResolvePausedSamplePosition(AudioClip clip, double dspNow)
+        {
+            if (_pausedSamplePosition > 0 && _pausedSamplePosition < clip.samples)
+            {
+                return _pausedSamplePosition;
+            }
+
+            return _loop ? EstimateLoopPosition(dspNow) : EstimateOneShotPosition(dspNow, clip);
+        }
+
+        private static int ClampClipSamplePosition(AudioClip clip, int sample)
+        {
+            int samples = clip.samples;
+            if (samples <= 1 || sample <= 0)
+            {
+                return 0;
+            }
+
+            return sample >= samples ? samples - 1 : sample;
         }
 
         /// <summary>
@@ -546,6 +853,12 @@ namespace AlicizaX.Audio.Runtime
             _follow = false;
             _pausedSelf = false;
             _pausedByBus = false;
+            _pausedByMaster = false;
+            _lastRestartTick = 0U;
+            _resetWhilePaused = false;
+            _pausedSamplePosition = 0;
+            _pendingRestartAfterLoad = false;
+            _reloadAttempts = 0;
             if (_occluded)
             {
                 _occluded = false;
@@ -645,48 +958,77 @@ namespace AlicizaX.Audio.Runtime
             ApplyRuntimeVolume();
             _startDsp = _service.Platform.DspTime;
             _source.Play();
-            if (Paused)
+            if (LocalPaused)
             {
                 _source.Pause();
+            }
+
+            if (Paused)
+            {
                 _pausedDsp = _startDsp;
+                _pausedSamplePosition = 0;
             }
         }
 
-        private void ApplyPauseTransition(bool wasPaused)
+        private void ApplyPauseTransition(bool wasLocalPaused, bool wasEffectivePaused, double dspNow)
         {
-            bool paused = Paused;
-            if (paused == wasPaused || _state == AudioAgentRuntimeState.Free)
+            if (_state == AudioAgentRuntimeState.Free)
             {
                 return;
             }
 
-            double dspNow = _service.Platform.DspTime;
-            if (paused)
+            bool localPaused = LocalPaused;
+            bool effectivePaused = Paused;
+
+            // 1. 统一按 EffectivePaused 边沿冻结时钟、顺延 _endDsp/_pausedTotal，彻底消除 Handle/Bus/Master 非 LIFO 交错偏差
+            if (effectivePaused != wasEffectivePaused)
             {
-                _pausedDsp = dspNow;
-                if (_state != AudioAgentRuntimeState.Loading && _source != null)
+                if (effectivePaused)
                 {
-                    _source.Pause();
+                    _pausedDsp = dspNow;
+                    if (_pendingRestartAfterLoad)
+                    {
+                        _pendingRestartAfterLoad = false;
+                        _resetWhilePaused = true;
+                    }
+
+                    if (_state != AudioAgentRuntimeState.Loading && _source != null && _kind == AudioVoiceKind.Clip && _playingClip != null)
+                    {
+                        _pausedSamplePosition = ClampClipSamplePosition(_playingClip, _source.timeSamples);
+                    }
                 }
-
-                return;
+                else if (_state != AudioAgentRuntimeState.Loading)
+                {
+                    double pausedFor = dspNow - _pausedDsp;
+                    if (pausedFor > 0d)
+                    {
+                        _endDsp += pausedFor;
+                        _pausedTotal += pausedFor;
+                    }
+                }
             }
 
-            if (_state == AudioAgentRuntimeState.Loading)
+            if (_state == AudioAgentRuntimeState.Loading || _source == null)
             {
                 return;
             }
 
-            double pausedFor = dspNow - _pausedDsp;
-            if (pausedFor > 0d)
+            // 2. 驱动底层 AudioSource：本地暂停位由 _source.Pause/UnPause 管理，全局暂停由 AudioListener.pause 管理
+            if (localPaused && !wasLocalPaused)
             {
-                _endDsp += pausedFor;
-                _pausedTotal += pausedFor;
+                _source.Pause();
             }
-
-            if (_source != null)
+            else if (!localPaused && wasLocalPaused && !_resetWhilePaused)
             {
                 _source.UnPause();
+            }
+
+            if (!effectivePaused && wasEffectivePaused && _resetWhilePaused)
+            {
+                _resetWhilePaused = false;
+                _lastRestartDsp = dspNow;
+                _lastRestartTick = _service.TickSequence;
+                Restart(dspNow, _service.Platform.OutputSampleRate, _service.StreamCarrier, usePausedPosition: true);
             }
         }
 

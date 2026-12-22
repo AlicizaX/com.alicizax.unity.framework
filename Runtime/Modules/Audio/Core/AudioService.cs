@@ -12,6 +12,15 @@ namespace AlicizaX.Audio.Runtime
     internal sealed unsafe class AudioService : ServiceBase, IAudioService, IServiceTickable
     {
         private const int StreamReleaseDrainTimeoutMs = 100;
+        private const float WatchdogPreFilterSeconds = 0.08f;
+        private const float WatchdogMaxDeltaPerFrame = 0.1f;
+        private const float WatchdogHitchDeltaThreshold = 0.5f;
+        private const float WatchdogStallSecondsThreshold = 1.5f;
+        private const int WatchdogStallFramesThreshold = 15;
+        private const float WatchdogCooldownSeconds = 5f;
+        private const int WatchdogMaxRetriesPerEpisode = 3;
+        internal const double ClockJumpBackwardThreshold = -0.001d;
+        private const double ClockJumpForwardThreshold = 0.25d;
 
         private readonly AudioGroupConfig[] _configs;
         private readonly int[] _streamCounts = new int[AudioTypes.Count];
@@ -21,6 +30,7 @@ namespace AlicizaX.Audio.Runtime
         private readonly AudioMasterBus _master;
         private readonly AudioMixer _audioMixer;
         private AudioListener _listener;
+        private IAudioOutputResetGuard _outputResetGuard;
         private readonly Transform _instanceRoot;
         private readonly AudioCapabilities _caps;
         private readonly AudioPlatform _platform;
@@ -31,6 +41,14 @@ namespace AlicizaX.Audio.Runtime
         private AudioClip _streamCarrier;
         private int _audioResetPending;
         private bool _outputSuspended;
+        private uint _tickSequence;
+        private double _lastObservedDsp = double.NaN;
+        private float _lastObservedRealtime = float.NaN;
+        private float _dspUnchangedSeconds;
+        private float _stallSeconds;
+        private int _stalledFrames;
+        private float _nextWatchdogResetTime = float.NegativeInfinity;
+        private int _watchdogRetries;
         private AudioSignal _endSignalHead;
         private AudioSignal _endSignalTail;
         private bool _flushingEndSignals;
@@ -97,6 +115,7 @@ namespace AlicizaX.Audio.Runtime
         internal bool OutputSuspended => _outputSuspended;
         internal bool MasterPaused => _master.Paused;
         internal bool Disposed => _disposed;
+        internal uint TickSequence => _tickSequence;
         internal Transform InstanceRoot => _instanceRoot;
 
         internal Transform ListenerTransform => _listener != null && _listener.enabled && _listener.gameObject.activeInHierarchy
@@ -132,6 +151,8 @@ namespace AlicizaX.Audio.Runtime
                 globalIndexOffset += _configs[i].MaxSourceCount + _streamCounts[i];
             }
 
+            _lastObservedDsp = _platform.DspTime;
+            _lastObservedRealtime = _platform.RealtimeSinceStartup;
             AudioSystemEvents.Attach(this);
             _diagnostics.ReportVoiceBudget(globalIndexOffset, AudioSettings.GetConfiguration().numRealVoices);
         }
@@ -176,9 +197,16 @@ namespace AlicizaX.Audio.Runtime
             _listener = listener;
         }
 
+        public void SetOutputResetGuard(IAudioOutputResetGuard guard)
+        {
+            AudioDiagnostics.AssertMainThread(_mainThreadId);
+            _outputResetGuard = guard;
+        }
+
         public bool TryPlay(in AudioPlayDesc desc, out AudioHandle handle, out AudioPlayError error)
         {
             AudioDiagnostics.AssertMainThread(_mainThreadId);
+            DrainPendingAudioResetIfNeeded();
             error = PlayCore(in desc.Data, out ulong value);
             handle = new AudioHandle(value);
             if (error != AudioPlayError.None)
@@ -220,14 +248,34 @@ namespace AlicizaX.Audio.Runtime
         public bool SetPaused(AudioHandle handle, bool paused)
         {
             AudioDiagnostics.AssertMainThread(_mainThreadId);
-            AudioAgent agent = _handleTable.Resolve(handle.Value);
-            if (agent == null)
+            if (_disposed)
             {
                 return false;
             }
 
-            agent.SetPausedSelf(paused);
+            DrainPendingAudioResetIfNeeded();
+            AudioAgent agent = _handleTable.Resolve(handle.Value);
+            if (agent == null)
+            {
+                FlushEndSignals();
+                return false;
+            }
+
+            agent.SetPausedSelf(paused, _platform.DspTime);
+            FlushEndSignals();
             return true;
+        }
+
+        public bool SetFollowTarget(AudioHandle handle, Transform target, Vector3 offset = default)
+        {
+            AudioDiagnostics.AssertMainThread(_mainThreadId);
+            if (target == null)
+            {
+                return false;
+            }
+
+            AudioAgent agent = _handleTable.Resolve(handle.Value);
+            return agent != null && agent.SetFollowTarget(target, offset);
         }
 
         public AudioPlaybackState GetState(AudioHandle handle)
@@ -243,7 +291,7 @@ namespace AlicizaX.Audio.Runtime
                 return AudioPlaybackState.Stopping;
             }
 
-            if (agent.Paused || _master.Paused)
+            if (agent.Paused)
             {
                 return AudioPlaybackState.Paused;
             }
@@ -295,16 +343,27 @@ namespace AlicizaX.Audio.Runtime
                 return;
             }
 
+            _tickSequence++;
+            double dspNow = _platform.DspTime;
+            double prevObservedDsp = _lastObservedDsp;
+
             // 服务根节点的 Update 排在业务脚本之前，所以本帧业务代码对缓存的使用都记为 now
             _cache.AdvanceClock(now);
-            if (Interlocked.Exchange(ref _audioResetPending, 0) != 0)
+            bool resetTriggered = Interlocked.Exchange(ref _audioResetPending, 0) != 0;
+            if (resetTriggered)
             {
-                RecoverFromAudioReset();
+                RecoverFromAudioReset(dspNow, unscaledDeltaTime);
             }
 
             if (_platform.GatesOutput)
             {
-                UpdateOutputGate();
+                UpdateOutputGate(dspNow, unscaledDeltaTime, resetTriggered);
+            }
+
+            // 未收到设备重置事件但驱动层 dspTime 依然发生倒退跳变时，防御性重定基准时钟，避免连续声源被锁死
+            if (!resetTriggered && !double.IsNaN(prevObservedDsp) && dspNow - prevObservedDsp < ClockJumpBackwardThreshold)
+            {
+                ApplyClockRebaseIfNeeded(dspNow, unscaledDeltaTime);
             }
 
             if (_streamReleaseQueue.Count > 0)
@@ -316,18 +375,28 @@ namespace AlicizaX.Audio.Runtime
             if (!_master.Paused)
             {
                 Transform listener = _occlusionUsed ? ListenerTransform : null;
-                double dspNow = _platform.DspTime;
                 for (int i = 0; i < _categories.Length; i++)
                 {
-                    _categories[i].Update(unscaledDeltaTime, now, dspNow, listener);
+                    _categories[i].Update(unscaledDeltaTime, now, dspNow, _tickSequence, listener);
                 }
             }
 
+            if (!resetTriggered)
+            {
+                UpdateOutputStallWatchdog(unscaledDeltaTime, now, dspNow, prevObservedDsp);
+            }
+            else
+            {
+                ResetWatchdogAccumulators();
+            }
+
+            _lastObservedDsp = dspNow;
+            _lastObservedRealtime = now;
             _cache.EvictExpired();
             FlushEndSignals();
         }
 
-        /// <summary>可能在音频线程上触发，只置标志，下一帧统一恢复。</summary>
+        /// <summary>可能在音频线程上触发，只置标志，下一帧或公共写操作前统一恢复。</summary>
         internal void OnAudioConfigurationChanged(bool deviceWasChanged)
         {
             Volatile.Write(ref _audioResetPending, 1);
@@ -341,22 +410,85 @@ namespace AlicizaX.Audio.Runtime
             }
         }
 
-        /// <summary>设备切换与出声门控解除共用的恢复：补播被系统停掉的循环音和流。</summary>
+        /// <summary>
+        /// 在公共状态变更（TryPlay / SetPaused / Bus.Paused / Master.Paused）前排空已到达但尚未经 Advance 处理的设备重置，
+        /// 保证新起播声源和暂停边沿都落在同一个已重定基准的 dspTime 纪元上；无重置时仅 1 次 Volatile.Read（零原生调用）。
+        /// 注意此处不提前调用 FlushEndSignals，避免在公开方法提交状态之前触发续体重入，由各公开入口返回前统一分发。
+        /// </summary>
+        internal void DrainPendingAudioResetIfNeeded()
+        {
+            if (_disposed || Volatile.Read(ref _audioResetPending) == 0)
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _audioResetPending, 0) == 0)
+            {
+                return;
+            }
+
+            double dspNow = _platform.DspTime;
+            float now = _platform.RealtimeSinceStartup;
+            double expectedDelta = float.IsNaN(_lastObservedRealtime) ? 0d : System.Math.Max(0d, now - _lastObservedRealtime);
+            RecoverFromAudioReset(dspNow, expectedDelta);
+            _lastObservedRealtime = now;
+            ResetWatchdogAccumulators();
+        }
+
+        /// <summary>设备切换与出声门控解除共用的恢复：同步 Master/Mixer，必要时幂等重定基准时钟，再通知全部分类声源。</summary>
         internal void RecoverFromAudioReset()
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             double dspNow = _platform.DspTime;
+            RecoverFromAudioReset(dspNow, 0d);
+            FlushEndSignals();
+        }
+
+        internal void RecoverFromAudioReset(double dspNow, double expectedFrameDelta)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ApplyClockRebaseIfNeeded(dspNow, expectedFrameDelta);
             int sampleRate = _platform.OutputSampleRate;
+
+            // 即使 Master 处于暂停态，也必须立即同步 AudioListener 与全部分类 Mixer 参数，防止设备重置后音量/静音漂移
+            _master.OnAudioReset();
             for (int i = 0; i < _categories.Length; i++)
             {
-                _categories[i].OnAudioReset(dspNow, sampleRate);
+                _categories[i].ReapplyMixerVolume();
             }
+
+            RecreateStreamCarrierIfNeeded(sampleRate);
+
+            // 始终通知全部声源：暂停态声源仅置 _resetWhilePaused 不起播，彻底统一 Handle/Bus/Master 暂停语义
+            for (int i = 0; i < _categories.Length; i++)
+            {
+                _categories[i].OnAudioReset(dspNow, sampleRate, _tickSequence, _streamCarrier);
+            }
+        }
+
+        internal void SetMasterPaused(bool paused, double dspNow)
+        {
+            for (int i = 0; i < _categories.Length; i++)
+            {
+                _categories[i].SetMasterPaused(paused, dspNow);
+            }
+
+            FlushEndSignals();
         }
 
         internal void StopAllCategories(AudioFade fade)
         {
             for (int i = 0; i < _categories.Length; i++)
             {
-                _categories[i].StopAll(fade);
+                _categories[i].StopAllInternal(fade);
             }
 
             FlushEndSignals();
@@ -367,14 +499,6 @@ namespace AlicizaX.Audio.Runtime
             for (int i = 0; i < _categories.Length; i++)
             {
                 _categories[i].Prewarm(clipVoices, streamVoices);
-            }
-        }
-
-        internal void ShiftAllAgents(double seconds)
-        {
-            for (int i = 0; i < _categories.Length; i++)
-            {
-                _categories[i].ShiftTime(seconds);
             }
         }
 
@@ -396,7 +520,7 @@ namespace AlicizaX.Audio.Runtime
         }
 
         // 续体重入时新入队的通知在同一轮继续分发；某个续体抛异常时，剩余通知留到下一次公开调用。
-        private void FlushEndSignals()
+        internal void FlushEndSignals()
         {
             if (_flushingEndSignals || _endSignalHead == null)
             {
@@ -426,7 +550,7 @@ namespace AlicizaX.Audio.Runtime
         }
 
         /// <summary>浏览器出声门控：输出停止时拒绝一次性音效，恢复时补播被丢弃的循环音。</summary>
-        private void UpdateOutputGate()
+        private void UpdateOutputGate(double dspNow, double expectedFrameDelta, bool alreadyRecoveredThisTick)
         {
             bool suspended = !_platform.IsOutputRunning();
             if (suspended == _outputSuspended)
@@ -436,10 +560,144 @@ namespace AlicizaX.Audio.Runtime
 
             _outputSuspended = suspended;
             _diagnostics.ReportOutputGate(suspended);
-            if (!suspended)
+            if (!suspended && !alreadyRecoveredThisTick)
             {
-                RecoverFromAudioReset();
+                RecoverFromAudioReset(dspNow, expectedFrameDelta);
             }
+        }
+
+        private void ApplyClockRebaseIfNeeded(double dspNow, double expectedFrameDelta)
+        {
+            if (!double.IsNaN(_lastObservedDsp))
+            {
+                double delta = dspNow - _lastObservedDsp;
+                double frameBudget = expectedFrameDelta > 0d ? expectedFrameDelta : 0d;
+                if (delta < ClockJumpBackwardThreshold || delta - frameBudget > ClockJumpForwardThreshold)
+                {
+                    for (int i = 0; i < _categories.Length; i++)
+                    {
+                        _categories[i].RebaseClock(delta);
+                    }
+                }
+            }
+
+            // 立即推进已观测时钟，确保同一帧内多次恢复路径严格幂等，绝不重复平移
+            _lastObservedDsp = dspNow;
+        }
+
+        private void RecreateStreamCarrierIfNeeded(int sampleRate)
+        {
+            if (_streamCarrier == null || _caps.StreamBackend != AudioStreamBackend.Filter)
+            {
+                return;
+            }
+
+            AudioClip previousCarrier = _streamCarrier;
+            _streamCarrier = CreateStreamCarrier(sampleRate);
+            for (int i = 0; i < _categories.Length; i++)
+            {
+                _categories[i].RebindStreamCarrier(_streamCarrier);
+            }
+
+            previousCarrier.SafeDestroySelf();
+        }
+
+        private void UpdateOutputStallWatchdog(float unscaledDeltaTime, float now, double dspNow, double prevObservedDsp)
+        {
+            if (_platform.GatesOutput)
+            {
+                ResetWatchdogEpisode();
+                return;
+            }
+
+            if (double.IsNaN(prevObservedDsp) || dspNow > prevObservedDsp)
+            {
+                // 仅在 dspTime 严格前向推进时判定底层输出恢复存活并重置重试配额
+                ResetWatchdogEpisode();
+                return;
+            }
+
+            if (dspNow < prevObservedDsp)
+            {
+                // 倒退跳变不证明输出恢复存活，只清零累加器，保留 _watchdogRetries 上限
+                ResetWatchdogAccumulators();
+                return;
+            }
+
+            if (_watchdogRetries >= WatchdogMaxRetriesPerEpisode)
+            {
+                // 本次连续卡死已达重试上限，在 dspTime 真正前向推进前直接零开销返回
+                return;
+            }
+
+            if (!(unscaledDeltaTime > 0f) || unscaledDeltaTime >= WatchdogHitchDeltaThreshold)
+            {
+                return;
+            }
+
+            float dt = unscaledDeltaTime > WatchdogMaxDeltaPerFrame ? WatchdogMaxDeltaPerFrame : unscaledDeltaTime;
+            _dspUnchangedSeconds += dt;
+            if (_dspUnchangedSeconds < WatchdogPreFilterSeconds)
+            {
+                // 60~360 FPS 正常帧在单次 DSP 缓冲（~21.3ms）内 dspTime 恒定，纯托管预滤器实现零原生调用、零池扫描
+                return;
+            }
+
+            if (_master.Paused
+                || _master.OutputStopped
+                || _platform.IsEditorPaused
+                || !_platform.IsAppActive
+                || !HasActiveAudibleVoices()
+                || (_outputResetGuard != null && !_outputResetGuard.CanAttemptReset()))
+            {
+                // 非恢复条件只清零累加器，绝不清空 _watchdogRetries，防止切窗/暂停/静音波动绕过 3 次上限
+                ResetWatchdogAccumulators();
+                return;
+            }
+
+            _stalledFrames++;
+            _stallSeconds += dt;
+
+            if (_stalledFrames < WatchdogStallFramesThreshold || _stallSeconds < WatchdogStallSecondsThreshold)
+            {
+                return;
+            }
+
+            if (_watchdogRetries >= WatchdogMaxRetriesPerEpisode || now < _nextWatchdogResetTime)
+            {
+                return;
+            }
+
+            _watchdogRetries++;
+            ResetWatchdogAccumulators();
+            _nextWatchdogResetTime = now + WatchdogCooldownSeconds;
+            _platform.TryResetOutput();
+        }
+
+        private void ResetWatchdogAccumulators()
+        {
+            _dspUnchangedSeconds = 0f;
+            _stallSeconds = 0f;
+            _stalledFrames = 0;
+        }
+
+        private void ResetWatchdogEpisode()
+        {
+            ResetWatchdogAccumulators();
+            _watchdogRetries = 0;
+        }
+
+        private bool HasActiveAudibleVoices()
+        {
+            for (int i = 0; i < _categories.Length; i++)
+            {
+                if (_categories[i].HasActivePlayingVoice())
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private AudioPlayError PlayCore(in AudioPlayData data, out ulong handle)

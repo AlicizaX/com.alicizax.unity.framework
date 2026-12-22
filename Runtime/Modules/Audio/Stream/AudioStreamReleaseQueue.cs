@@ -1,3 +1,4 @@
+using System;
 using System.Diagnostics;
 using System.Threading;
 
@@ -12,6 +13,7 @@ namespace AlicizaX.Audio.Runtime
         private struct Pending
         {
             public AudioStreamPort Port;
+            public IntPtr Token;
             public AudioRingHeader* Ring;
             public int Seq;
         }
@@ -26,14 +28,14 @@ namespace AlicizaX.Audio.Runtime
 
         internal int Count => _count;
 
-        internal void Add(AudioStreamPort port, AudioRingHeader* ring, int seq)
+        internal void Add(AudioStreamPort port, IntPtr token, AudioRingHeader* ring, int seq)
         {
             if (_count == _items.Length)
             {
-                System.Array.Resize(ref _items, _items.Length << 1);
+                Array.Resize(ref _items, _items.Length << 1);
             }
 
-            _items[_count++] = new Pending { Port = port, Ring = ring, Seq = seq };
+            _items[_count++] = new Pending { Port = port, Token = token, Ring = ring, Seq = seq };
         }
 
         internal void Poll()
@@ -41,19 +43,22 @@ namespace AlicizaX.Audio.Runtime
             for (int i = _count - 1; i >= 0; i--)
             {
                 ref Pending item = ref _items[i];
-                if (!item.Port.HasReadEnded(item.Seq))
+                if (!item.Port.HasReadEnded(item.Token, item.Seq))
                 {
                     continue;
                 }
 
                 AudioRing.ReleaseConsumerAndRef(item.Ring);
-                item.Port.OnDeferredReleaseDone();
+                AudioStreamPort.ReleaseDetachToken(item.Token);
                 _items[i] = _items[--_count];
                 _items[_count] = default;
             }
         }
 
-        /// <summary>服务释放时调用：一次读取最多持续一个 DSP 缓冲，短暂等待后释放；超时则放弃这块内存。</summary>
+        /// <summary>
+        /// 服务释放时调用：一次读取最多持续一个 DSP 缓冲，短暂等待后释放；
+        /// 超时放弃未完成的环形缓冲以避免 UAF，同时仍释放独立的交接槽令牌引用，防止原生槽位泄漏。
+        /// </summary>
         internal void Drain(int timeoutMilliseconds)
         {
             var stopwatch = Stopwatch.StartNew();
@@ -71,6 +76,7 @@ namespace AlicizaX.Audio.Runtime
 
             for (int i = 0; i < _count; i++)
             {
+                AudioStreamPort.ReleaseDetachToken(_items[i].Token);
                 _items[i] = default;
             }
 

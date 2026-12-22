@@ -603,5 +603,782 @@ namespace AlicizaX.Audio.Tests
             Assert.That(output.Stops, Is.EqualTo(3 * expected));
             Assert.That(output.Starts, Is.EqualTo(3 * expected), "disposing the service restarts a stopped output");
         }
+
+        private sealed class ToggleResetGuard : IAudioOutputResetGuard
+        {
+            public bool Allow = true;
+            public int Queries;
+
+            public bool CanAttemptReset()
+            {
+                Queries++;
+                return Allow;
+            }
+        }
+
+        [Test]
+        public void AudioResetRestoresMasterAndAllCategoryMixerParametersEvenWhileMasterPaused()
+        {
+            using var f = ManualFixture(out var platform);
+            f.Audio.Master.Volume = 0.45f;
+            f.Audio.Bus(AudioType.Music).Volume = 0.5f;
+            f.Audio.Bus(AudioType.Voice).Muted = true;
+            f.Audio.Bus(AudioType.Sound).Volume = 0.25f;
+
+            AudioHandle bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            AudioHandle pausedSfx = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("sfx", 2f)).Looping());
+            Assert.That(f.Audio.SetPaused(pausedSfx, true), Is.True);
+
+            f.Audio.Master.Paused = true;
+            Step(f, platform, 0.2f);
+
+            // 模拟底层设备重置冲毁 AudioListener 与 AudioMixer 暴露参数，并停掉声源
+            AudioListener.volume = 1f;
+            AudioListener.pause = false;
+            f.Mixer.SetFloat("MusicVolume", 0f);
+            f.Mixer.SetFloat("VoiceVolume", 0f);
+            f.Mixer.SetFloat("SoundVolume", 0f);
+            f.Source(bgm).Stop();
+            f.Source(pausedSfx).Stop();
+
+            f.Audio.OnAudioConfigurationChanged(true);
+            f.Audio.Diagnostics.ResetCounters();
+            Step(f, platform, 0.02f);
+
+            // Master 暂停期间也要立即恢复 AudioListener 与全部 Mixer 暴露参数，但不提前播声源
+            Assert.That(AudioListener.volume, Is.EqualTo(0.45f).Within(1e-4f));
+            Assert.That(AudioListener.pause, Is.True);
+            Assert.That(Decibels(f, "MusicVolume"), Is.EqualTo(20f * Mathf.Log10(0.5f)).Within(0.02f));
+            Assert.That(Decibels(f, "VoiceVolume"), Is.EqualTo(-80f).Within(0.02f));
+            Assert.That(Decibels(f, "SoundVolume"), Is.EqualTo(20f * Mathf.Log10(0.25f)).Within(0.02f));
+            Assert.That(f.Audio.Diagnostics.RecoverPlays, Is.Zero, "must not start voices while master is paused");
+            Assert.That(f.Source(bgm).isPlaying, Is.False);
+            Assert.That(f.Source(pausedSfx).isPlaying, Is.False);
+
+            // 解除 Master 暂停：仅恢复未自行暂停的 BGM，自行暂停的声源仍保持暂停
+            f.Audio.Master.Paused = false;
+            Assert.That(f.Source(bgm).isPlaying, Is.True);
+            Assert.That(f.Source(pausedSfx).isPlaying, Is.False, "individually paused voice must stay paused on master resume");
+            Assert.That(f.Audio.GetState(pausedSfx), Is.EqualTo(AudioPlaybackState.Paused));
+
+            // 解除单声源暂停：重启该声源
+            Assert.That(f.Audio.SetPaused(pausedSfx, false), Is.True);
+            Assert.That(f.Source(pausedSfx).isPlaying, Is.True);
+
+            f.Audio.Master.StopAll();
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void AudioResetRebasesClockAcrossBackwardAndForwardJumpsWithoutDoubleRestart()
+        {
+            using var f = ManualFixture(out var platform);
+            AudioHandle loop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            AudioHandle pausedLoop = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, f.DirectClip("amb", 2f)).Looping());
+            AudioHandle oneShot = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("sfx", 2f)));
+
+            Step(f, platform, 0.5f); // Dsp = 100.5
+            Assert.That(f.Audio.SetPaused(pausedLoop, true), Is.True);
+            Step(f, platform, 0.25f); // Dsp = 100.75 (loop played 0.75s, pausedLoop paused at 0.5s, oneShot has 1.25s left)
+
+            // 模拟 FMOD 重置导致 dspTime 倒退归零（100.75 -> 1.0）
+            f.Source(loop).Stop();
+            f.Source(pausedLoop).Stop();
+            f.Source(oneShot).Stop();
+            platform.Dsp = 1.0d;
+            f.Audio.OnAudioConfigurationChanged(true);
+            f.Audio.Diagnostics.ResetCounters();
+            f.Audio.Advance(0.02f, platform.Realtime + 0.02f);
+            platform.Realtime += 0.02f;
+
+            Assert.That(f.Source(loop).isPlaying, Is.True);
+            Assert.That(f.Source(loop).timeSamples, Is.EqualTo((int)(0.75 * 8000)).Within(400));
+            Assert.That(f.Source(oneShot).isPlaying, Is.True);
+            Assert.That(f.Source(oneShot).timeSamples, Is.EqualTo((int)(0.75 * 8000)).Within(400));
+            Assert.That(f.Agent(oneShot).EndDsp, Is.EqualTo(2.25d).Within(0.01d));
+            Assert.That(f.Audio.Diagnostics.RecoverPlays, Is.EqualTo(2), "loop and long one-shot each recover once, no same-tick double restart");
+
+            // 倒退重置后 _lastRestartDsp 也已重定基准，下一帧再停也能立即恢复
+            f.Source(loop).Stop();
+            Step(f, platform, 0.05f); // Dsp = 1.05
+            Assert.That(f.Source(loop).isPlaying, Is.True);
+            Assert.That(f.Audio.Diagnostics.RecoverPlays, Is.EqualTo(3));
+
+            // 暂停中的声源经过 0.05s 新时钟再解除暂停，应精准从暂停点 0.5s 处重启
+            Assert.That(f.Audio.SetPaused(pausedLoop, false), Is.True);
+            Assert.That(f.Source(pausedLoop).isPlaying, Is.True);
+            Assert.That(f.Source(pausedLoop).timeSamples, Is.EqualTo((int)(0.5 * 8000)).Within(400));
+
+            // 模拟大幅前跳（1.05 -> 501.05）同样重定基准，不误杀仍有剩余时长的 one-shot
+            f.Source(oneShot).Stop();
+            platform.Dsp = 501.05d;
+            f.Audio.OnAudioConfigurationChanged(true);
+            f.Audio.Advance(0.02f, platform.Realtime + 0.02f);
+            platform.Realtime += 0.02f;
+            Assert.That(f.IsPlaying(oneShot), Is.True);
+            Assert.That(f.Source(oneShot).isPlaying, Is.True);
+            Assert.That(f.Agent(oneShot).EndDsp, Is.EqualTo(502.25d).Within(0.02d));
+
+            f.Audio.Master.StopAll();
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void AudioResetResumesLongOneShotAndImmediatelyReclaimsShortFadingAndExpiringOneShots()
+        {
+            using var f = ManualFixture(out var platform);
+            AudioHandle shortSfx = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("short", 0.15f)));
+            AudioHandle fadingSfx = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("fading", 2f)));
+            AudioHandle expiringSfx = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("expiring", 0.5f)));
+            AudioHandle longSfx = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("long", 2f)));
+
+            UniTask shortEnd = f.Audio.WaitForEndAsync(shortSfx);
+            UniTask fadingEnd = f.Audio.WaitForEndAsync(fadingSfx);
+            UniTask expiringEnd = f.Audio.WaitForEndAsync(expiringSfx);
+
+            Assert.That(f.Audio.Stop(fadingSfx, 1f), Is.True);
+            Step(f, platform, 0.47f); // expiringSfx 只剩 0.03s (< 0.05s)，longSfx 已播 0.47s 还剩 1.53s
+
+            f.Source(shortSfx).Stop();
+            f.Source(fadingSfx).Stop();
+            f.Source(expiringSfx).Stop();
+            f.Source(longSfx).Stop();
+
+            f.Audio.OnAudioConfigurationChanged(true);
+            Step(f, platform, 0.01f); // 0.48s elapsed, expiringSfx left 0.02s
+
+            Assert.That(f.IsPlaying(shortSfx), Is.False, "short (<0.25s) one-shot is immediately reclaimed");
+            Assert.That(f.IsPlaying(fadingSfx), Is.False, "fading-out one-shot is immediately reclaimed");
+            Assert.That(f.IsPlaying(expiringSfx), Is.False, "expiring (<0.05s left) one-shot is immediately reclaimed");
+            Assert.That(shortEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(fadingEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(expiringEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+
+            Assert.That(f.IsPlaying(longSfx), Is.True, "long loaded one-shot resumes seamlessly");
+            Assert.That(f.Source(longSfx).isPlaying, Is.True);
+            Assert.That(f.Source(longSfx).timeSamples, Is.EqualTo((int)(0.48 * 8000)).Within(400));
+
+            f.Audio.Stop(longSfx);
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void SetFollowTargetRebindsClipAndStreamInPlaceWithoutInterruptingPlayback()
+        {
+            bool streams = AudioPlatform.CompiledCapabilities.Streams;
+            using var f = new AudioFixture(voices: 2, streams: streams ? 1 : 0);
+            var anchorA = f.Resources.Keep(new GameObject("anchor-a")).transform;
+            var anchorB = f.Resources.Keep(new GameObject("anchor-b")).transform;
+            anchorA.position = new Vector3(1, 0, 0);
+            anchorB.position = new Vector3(10, 2, -4);
+
+            // 2D 声源原地切为 3D 跟随
+            AudioHandle flatClip = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("clip", 2f)).Looping());
+            var clipSource = f.Source(flatClip);
+            Assert.That(clipSource.spatialBlend, Is.Zero);
+            Assert.That(f.Audio.SetFollowTarget(flatClip, null), Is.False);
+            Assert.That(f.Audio.SetFollowTarget(AudioHandle.None, anchorB), Is.False);
+            Assert.That(f.IsPlaying(flatClip), Is.True, "invalid SetFollowTarget never stops the voice");
+
+            Assert.That(f.Audio.SetFollowTarget(flatClip, anchorB, new Vector3(0, 1, 0)), Is.True);
+            Assert.That(f.Source(flatClip), Is.SameAs(clipSource));
+            Assert.That(clipSource.spatialBlend, Is.EqualTo(f.Groups[(int)AudioType.Sound].SpatialBlend).Within(1e-4f));
+            Assert.That(Vector3.Distance(clipSource.transform.position, new Vector3(10, 3, -4)), Is.LessThan(1e-4f));
+
+            if (streams)
+            {
+                using var buffer = new AudioStreamBuffer(16000);
+                AudioHandle stream = f.Play(AudioPlayDesc.Stream(AudioType.Voice, buffer).Follow(anchorA));
+                var streamSource = f.Source(stream);
+                Assert.That(Vector3.Distance(streamSource.transform.position, anchorA.position), Is.LessThan(1e-4f));
+
+                // 原地换绑目标：不 Stop/Detach，不触发 StreamAlreadyPlaying
+                Assert.That(f.Audio.SetFollowTarget(stream, anchorB, new Vector3(0, 0.5f, 0)), Is.True);
+                Assert.That(f.Source(stream), Is.SameAs(streamSource));
+                Assert.That(f.IsPlaying(stream), Is.True);
+                Assert.That(Vector3.Distance(streamSource.transform.position, new Vector3(10, 2.5f, -4)), Is.LessThan(1e-4f));
+
+                // 销毁旧目标不影响已换绑的新目标
+                UnityEngine.Object.DestroyImmediate(anchorA.gameObject);
+                f.Tick();
+                Assert.That(f.IsPlaying(stream), Is.True);
+
+                f.Audio.Stop(stream);
+                f.Tick();
+            }
+
+            f.Audio.Stop(flatClip);
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void FilterCarrierIsRecreatedAndReboundToActiveAndIdleStreamVoicesOnAudioReset()
+        {
+            if (AudioPlatform.CompiledCapabilities.StreamBackend != AudioStreamBackend.Filter)
+            {
+                Assert.Ignore("Carrier recreation applies to the Filter stream backend.");
+            }
+
+            using var f = ManualFixture(out var platform, streams: 2);
+            f.Audio.Bus(AudioType.Voice).Prewarm(0, 2);
+            AudioClip oldCarrier = f.Audio.StreamCarrier;
+            Assert.That(oldCarrier, Is.Not.Null);
+            Assert.That(oldCarrier.frequency, Is.EqualTo(48000));
+
+            AudioHandle active = f.Play(AudioPlayDesc.Stream(AudioType.Voice, new SilentStream()));
+            AudioVoicePool pool = f.Audio.GetCategory(AudioType.Voice).StreamPool;
+            Assert.That(pool.CreatedCount, Is.EqualTo(2));
+            Assert.That(pool.ActiveCount, Is.EqualTo(1));
+            AudioAgent idleAgent = pool.Agents[1];
+            Assert.That(idleAgent.Source.clip, Is.SameAs(oldCarrier));
+
+            platform.SampleRate = 16000;
+            f.Audio.OnAudioConfigurationChanged(true);
+            Step(f, platform, 0.02f);
+
+            AudioClip newCarrier = f.Audio.StreamCarrier;
+            Assert.That(newCarrier, Is.Not.Null);
+            Assert.That(newCarrier, Is.Not.SameAs(oldCarrier));
+            Assert.That(newCarrier.frequency, Is.EqualTo(16000));
+            Assert.That(f.Source(active).clip, Is.SameAs(newCarrier));
+            Assert.That(f.Source(active).isPlaying, Is.True);
+            Assert.That(idleAgent.Source.clip, Is.SameAs(newCarrier), "idle prewarmed stream voices must also rebind before old carrier is destroyed");
+
+            f.Audio.Stop(active);
+            f.Tick();
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void OutputStallWatchdogRespectsThresholdsGuardHitchesPauseAndRetryCap()
+        {
+            using var f = ManualFixture(out var platform);
+            var guard = new ToggleResetGuard { Allow = true };
+            f.Audio.SetOutputResetGuard(guard);
+
+            // 1. 无活跃可听声源时绝不触发
+            for (int i = 0; i < 30; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero);
+
+            AudioHandle bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            Step(f, platform, 0.02f, dspRunning: true); // 确立基准 dsp
+
+            // 2. 编辑器暂停、应用失焦或单帧长卡顿（>=0.5s）不触发
+            platform.EditorPaused = true;
+            for (int i = 0; i < 20; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero);
+            platform.EditorPaused = false;
+
+            platform.AppActive = false;
+            for (int i = 0; i < 20; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero);
+            platform.AppActive = true;
+
+            for (int i = 0; i < 20; i++) Step(f, platform, 0.6f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero, "hitch frames >= 0.5s must not trigger reset");
+
+            // 3. 外部门控拒绝时不触发
+            guard.Allow = false;
+            for (int i = 0; i < 25; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero);
+            Assert.That(guard.Queries, Is.GreaterThan(0));
+            guard.Allow = true;
+
+            // 4. 必须同时满足 >=15 帧且 >=1.5s（单帧上限按 0.1s 计）才触发第一次恢复
+            for (int i = 0; i < 14; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.Zero, "14 frames / 1.4s is below threshold");
+            // 即使 Reset 同步触发了 OnAudioConfigurationChanged，但 dspTime 依然不动，仍受 3 次重试上限约束
+            platform.OnTryResetOutput = () => f.Audio.OnAudioConfigurationChanged(false);
+            Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(1));
+
+            // 5. 5 秒冷却期内不重复触发
+            for (int i = 0; i < 40; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(1), "cooldown blocks reset within 5s");
+
+            // 冷却后最多重试到总计 3 次，不再无限风暴
+            for (int i = 0; i < 300; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(3), "capped at 3 retries per continuous stall episode");
+
+            // 6. dspTime 一旦恢复推进，重置配额清零，下一次独立卡死可重新恢复
+            Step(f, platform, 0.1f, dspRunning: true);
+            platform.Realtime += 6f;
+            for (int i = 0; i < 15; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(4));
+
+            f.Audio.SetOutputResetGuard(null);
+            f.Audio.Stop(bgm);
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void NonLifoPauseInterleavingsAndPlayWhileMasterPausedPreserveExactClockAndResetRecovery()
+        {
+            using var f = ManualFixture(out var platform);
+            AudioHandle vA = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgmA", 2f)).Looping());
+            AudioHandle vB = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("sfxB", 2f)));
+
+            Step(f, platform, 0.5f); // Dsp = 100.5（vA、vB 均已播 0.5s）
+
+            // Trace 1A：Self 暂停 -> Master 暂停 -> 设备重置 -> Master 仍暂停时解除 Self -> 解除 Master
+            Assert.That(f.Audio.SetPaused(vA, true), Is.True);
+            f.Audio.Master.Paused = true;
+            Step(f, platform, 2.0f); // Dsp = 102.5
+            f.Source(vA).Stop();
+            f.Source(vB).Stop();
+            f.Audio.OnAudioConfigurationChanged(true);
+            Step(f, platform, 1.0f); // Dsp = 103.5（已暂停 3.0s）
+            Assert.That(f.Audio.SetPaused(vA, false), Is.True);
+            Assert.That(f.Source(vA).isPlaying, Is.False, "still master-paused");
+            Step(f, platform, 1.0f); // Dsp = 104.5（总暂停 4.0s）
+            f.Audio.Master.Paused = false;
+            Assert.That(f.Source(vA).isPlaying, Is.True);
+            Assert.That(f.Source(vA).timeSamples, Is.EqualTo((int)(0.5 * 8000)).Within(400), "no double-counted pause");
+            Assert.That(f.Source(vB).isPlaying, Is.True);
+            Assert.That(f.Agent(vB).EndDsp, Is.EqualTo(106.0d).Within(0.01d));
+
+            // Trace 1B：Master 暂停 -> 3s 后加 Self 暂停 -> 解除 Master -> 解除 Self，3s 暂停时长不得丢失
+            f.Audio.Master.Paused = true;
+            Step(f, platform, 3.0f); // Dsp = 107.5
+            Assert.That(f.Audio.SetPaused(vB, true), Is.True);
+            Step(f, platform, 1.0f); // Dsp = 108.5
+            f.Audio.Master.Paused = false;
+            Assert.That(f.Audio.GetState(vB), Is.EqualTo(AudioPlaybackState.Paused));
+            Step(f, platform, 1.0f); // Dsp = 109.5（vB 总计新暂停 5.0s）
+            Assert.That(f.Audio.SetPaused(vB, false), Is.True);
+            Assert.That(f.IsPlaying(vB), Is.True, "3s master pause before self pause must be preserved");
+            Assert.That(f.Agent(vB).EndDsp, Is.EqualTo(111.0d).Within(0.01d), "still has 1.5s remaining");
+
+            // Trace 1C：Master 暂停期间新建声源，解除 Master 时只顺延该声源实际暂停的 1s（非整个 Master 暂停时长）
+            f.Audio.Master.Paused = true;
+            Step(f, platform, 5.0f); // Dsp = 114.5
+            AudioHandle late = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("late", 2f)));
+            Assert.That(f.Agent(late).EndDsp, Is.EqualTo(116.5d).Within(0.01d));
+            Step(f, platform, 1.0f); // Dsp = 115.5
+            f.Audio.Master.Paused = false;
+            Assert.That(f.Agent(late).EndDsp, Is.EqualTo(117.5d).Within(0.01d), "shifted only by 1s, not 6s");
+
+            // Trace Bus Pause -> Reset -> Bus Unpause 同步刷新过期 one-shot 的 WaitForEndAsync
+            AudioHandle shortOnBus = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, f.DirectClip("shortBus", 0.1f)));
+            UniTask shortBusEnd = f.Audio.WaitForEndAsync(shortOnBus);
+            f.Audio.Bus(AudioType.Ambient).Paused = true;
+            f.Source(shortOnBus).Stop();
+            f.Audio.OnAudioConfigurationChanged(true);
+            Step(f, platform, 0.2f);
+            f.Audio.Bus(AudioType.Ambient).Paused = false;
+            Assert.That(f.IsPlaying(shortOnBus), Is.False);
+            Assert.That(shortBusEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded), "Bus unpause flushes reclaimed waiter synchronously");
+
+            f.Audio.Master.StopAll();
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void PendingAudioResetIsDrainedBeforePublicApisAndNeverDoubleRebasesWithOutputGate()
+        {
+            // 1. 收到设备重置（dsp 倒退）但尚未 Advance，紧接着调用 TryPlay 与 Master.Paused=true，新旧声源均落在统一纪元
+            using (var f = ManualFixture(out var platform))
+            {
+                AudioHandle oldLoop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("old", 2f)).Looping());
+                Step(f, platform, 0.5f); // Dsp = 100.5
+                f.Source(oldLoop).Stop();
+                platform.Dsp = 1.0d;
+                f.Audio.OnAudioConfigurationChanged(true);
+
+                // 未先 Advance 直接起播新 one-shot，不应被随后 Advance 误平移 -99.5s 杀死
+                AudioHandle fresh = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("fresh", 2f)));
+                Assert.That(f.Agent(fresh).StartDsp, Is.EqualTo(1.0d).Within(1e-6));
+                Assert.That(f.Agent(fresh).EndDsp, Is.EqualTo(3.0d).Within(1e-6));
+                Step(f, platform, 0.05f);
+                Assert.That(f.IsPlaying(fresh), Is.True);
+                Assert.That(f.Agent(fresh).EndDsp, Is.EqualTo(3.0d).Within(1e-6));
+                Assert.That(f.Source(oldLoop).isPlaying, Is.True);
+                Assert.That(f.Source(oldLoop).timeSamples, Is.EqualTo((int)(0.5 * 8000)).Within(400));
+
+                f.Audio.Master.StopAll();
+                f.CheckIdle();
+            }
+
+            // 2. 同帧 resetTriggered + OutputGate 解除：严禁双重 RebaseClock
+            var gated = new ManualAudioPlatform { Gated = true, OutputRunning = false };
+            using (var f = new AudioFixture(initialize: false))
+            {
+                f.Platform = gated;
+                f.Reinitialize();
+                AudioHandle loop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+                Step(f, gated, 0.5f); // Dsp = 100.5
+                f.Source(loop).Stop();
+
+                gated.Dsp = 1.0d;
+                gated.OutputRunning = true;
+                f.Audio.OnAudioConfigurationChanged(true);
+                f.Audio.Advance(0.02f, gated.Realtime + 0.02f);
+                gated.Realtime += 0.02f;
+
+                Assert.That(f.Audio.OutputSuspended, Is.False);
+                Assert.That(f.Source(loop).isPlaying, Is.True);
+                Assert.That(f.Agent(loop).StartDsp, Is.EqualTo(0.5d).Within(0.02d), "rebased exactly once (-99.5), never twice (-199.0)");
+                Assert.That(f.Source(loop).timeSamples, Is.EqualTo((int)(0.5 * 8000)).Within(400));
+
+                f.Audio.Stop(loop);
+                f.CheckIdle();
+            }
+        }
+
+        [Test]
+        public void AudioResetToleratesSubMsJitterReclaimsDisabledSourcesAndBusStopAllFlushesWaiters()
+        {
+            using var f = ManualFixture(out var platform);
+            AudioHandle freshLong = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("long", 2f)));
+            AudioHandle disabledLoop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("loop", 2f)).Looping());
+            UniTask disabledEnd = f.Audio.WaitForEndAsync(disabledLoop);
+
+            // 亚毫秒反向抖动（-0.5ms）不得误杀刚起播的长音效；已禁用的声源应立即回收且不增加 RecoverPlays
+            f.Source(freshLong).Stop();
+            f.Source(disabledLoop).enabled = false;
+            platform.Dsp -= 0.0005d;
+            f.Audio.Diagnostics.ResetCounters();
+            f.Audio.OnAudioConfigurationChanged(true);
+            f.Audio.Advance(0.02f, platform.Realtime + 0.02f);
+            platform.Realtime += 0.02f;
+
+            Assert.That(f.IsPlaying(freshLong), Is.True, "sub-ms jitter must not kill a fresh 2s one-shot");
+            Assert.That(f.Source(freshLong).isPlaying, Is.True);
+            Assert.That(f.IsPlaying(disabledLoop), Is.False, "disabled source is reclaimed on reset without play warning");
+            Assert.That(disabledEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            Assert.That(f.Audio.Diagnostics.RecoverPlays, Is.EqualTo(1));
+
+            // Category.StopAll 与 Enabled=false 均须同步刷新 WaitForEndAsync
+            UniTask longEnd = f.Audio.WaitForEndAsync(freshLong);
+            f.Audio.Bus(AudioType.Sound).StopAll();
+            Assert.That(longEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+
+            AudioHandle busClip = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, f.DirectClip("amb", 2f)).Looping());
+            UniTask busEnd = f.Audio.WaitForEndAsync(busClip);
+            f.Audio.Bus(AudioType.Ambient).Enabled = false;
+            Assert.That(busEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+            f.Audio.Bus(AudioType.Ambient).Enabled = true;
+
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void WatchdogPreventsRetryCapBypassAndSkipsNativeChecksAtHighFps()
+        {
+            using var f = ManualFixture(out var platform);
+            var guard = new ToggleResetGuard { Allow = true };
+            f.Audio.SetOutputResetGuard(guard);
+            AudioHandle bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            Step(f, platform, 0.02f, dspRunning: true);
+
+            // 1. 120 FPS 正常节奏（每 3 帧中 2 帧 dsp 不变、第 3 帧推进）：零 guard 查询
+            guard.Queries = 0;
+            for (int cycle = 0; cycle < 30; cycle++)
+            {
+                Step(f, platform, 0.008f, dspRunning: false);
+                Step(f, platform, 0.008f, dspRunning: false);
+                Step(f, platform, 0.008f, dspRunning: true);
+            }
+
+            Assert.That(guard.Queries, Is.Zero, "high-FPS normal DSP cadence must skip watchdog native/guard queries");
+
+            // 2. NaN deltaTime 不得污染累加器
+            f.Audio.Advance(float.NaN, platform.Realtime);
+            Assert.That(platform.OutputResetAttempts, Is.Zero);
+
+            // 3. 打满 3 次重试上限后，切换 guard / 停启声源 / 切换 Master.Paused / dsp 倒退均不得绕过上限
+            for (int i = 0; i < 300; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(3));
+
+            guard.Allow = false;
+            Step(f, platform, 0.1f, dspRunning: false);
+            guard.Allow = true;
+            f.Audio.Stop(bgm);
+            Step(f, platform, 0.1f, dspRunning: false);
+            bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm2", 2f)).Looping());
+            f.Audio.Master.Paused = true;
+            Step(f, platform, 0.1f, dspRunning: false);
+            f.Audio.Master.Paused = false;
+            platform.Dsp = 0.0d; // 倒退跳变但继续卡死
+            platform.Realtime += 10f;
+            for (int i = 0; i < 60; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(3), "retry cap must hold until dspTime strictly advances forward");
+
+            f.Audio.SetOutputResetGuard(null);
+            f.Audio.Stop(bgm);
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void SetFollowTargetPreservesSpatialOverrideResetsOcclusionAndGuardsDestroyedHost()
+        {
+            using var f = new AudioFixture(voices: 2, initialize: false);
+            AudioFixture.Set(f.Groups[(int)AudioType.Ambient], "m_OcclusionEnabled", true);
+            AudioFixture.Set(f.Groups[(int)AudioType.Ambient], "m_OcclusionCheckInterval", 10f);
+            f.Reinitialize();
+            f.Clip("asyncClip");
+
+            var wall = f.Resources.Keep(new GameObject("wall"));
+            wall.transform.position = new Vector3(5, 0, 0);
+            wall.AddComponent<BoxCollider>();
+            Physics.SyncTransforms();
+
+            var occludedTarget = f.Resources.Keep(new GameObject("occluded")).transform;
+            occludedTarget.position = new Vector3(10, 0, 0);
+            var clearTarget = f.Resources.Keep(new GameObject("clear")).transform;
+            clearTarget.position = new Vector3(-10, 0, 0);
+
+            var customSpatial = new AudioSpatialOptions(0.65f, 4f, 42f, AudioRolloffMode.Linear);
+            AudioHandle handle = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, f.DirectClip("amb", 2f))
+                .Follow(occludedTarget).WithSpatial(customSpatial).Looping());
+            f.Tick();
+            var source = f.Source(handle);
+            Assert.That(source.GetComponent<AudioLowPassFilter>().enabled, Is.True);
+
+            // 换绑到无遮挡目标：保留自定义 3D 曲线并在下一帧立即重算遮挡（不等 10s interval）
+            Assert.That(f.Audio.SetFollowTarget(handle, clearTarget), Is.True);
+            Assert.That(source.spatialBlend, Is.EqualTo(0.65f).Within(1e-4f));
+            Assert.That(source.minDistance, Is.EqualTo(4f));
+            Assert.That(source.maxDistance, Is.EqualTo(42f));
+            Assert.That(source.rolloffMode, Is.EqualTo(AudioRolloffMode.Linear));
+            f.Tick();
+            Assert.That(source.GetComponent<AudioLowPassFilter>().enabled, Is.False, "occlusion re-evaluates immediately after rebind");
+
+            // Loading 态也能安全换绑
+            f.Loader.CompleteImmediately = false;
+            AudioHandle loading = f.Play(AudioPlayDesc.Address(AudioType.Ambient, "asyncClip").Follow(occludedTarget).Looping().LoadAsync());
+            Assert.That(f.Audio.GetState(loading), Is.EqualTo(AudioPlaybackState.Loading));
+            Assert.That(f.Audio.SetFollowTarget(loading, clearTarget), Is.True);
+            Assert.That(Vector3.Distance(f.Source(loading).transform.position, clearTarget.position), Is.LessThan(1e-4f));
+            f.Audio.Stop(loading);
+
+            // 外部销毁宿主后返回 false
+            UnityEngine.Object.DestroyImmediate(source.gameObject);
+            Assert.That(f.Audio.SetFollowTarget(handle, clearTarget), Is.False);
+            f.Tick();
+
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void PostDisposeAudioResetAndMidSetterContinuationsStayConsistent()
+        {
+            // 1. Shutdown 后音频线程残余回调置 _audioResetPending=1，后续调用绝不能破坏已还原的 AudioListener
+            using (var f = ManualFixture(out var platform))
+            {
+                f.Audio.Master.Volume = 0.25f;
+                f.Audio.Master.Paused = true;
+                AudioService disposed = f.Audio;
+                f.Shutdown();
+                Assert.That(AudioListener.volume, Is.EqualTo(1f));
+                Assert.That(AudioListener.pause, Is.False);
+
+                disposed.OnAudioConfigurationChanged(true);
+                Assert.That(disposed.TryPlay(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("x", 1f)), out _, out AudioPlayError err), Is.False);
+                Assert.That(err, Is.EqualTo(AudioPlayError.ServiceDisposed));
+                Assert.That(disposed.SetPaused(AudioHandle.None, true), Is.False);
+                disposed.Master.Paused = false;
+                Assert.That(AudioListener.volume, Is.EqualTo(1f), "disposed service must never clobber AudioListener.volume");
+                Assert.That(AudioListener.pause, Is.False, "disposed service must never clobber AudioListener.pause");
+            }
+
+            // 2. Master.Paused=true 排空挂起重置时，WaitForEndAsync 续体必须在 setter 提交完成后再执行
+            using (var f = ManualFixture(out var platform))
+            {
+                AudioHandle expiring = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("short", 0.1f)));
+                AudioHandle loop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+                bool sawMasterPausedInContinuation = false;
+                RunContinuation(f.Audio.WaitForEndAsync(expiring)).Forget();
+
+                f.Source(expiring).Stop();
+                f.Source(loop).Stop();
+                f.Audio.OnAudioConfigurationChanged(true);
+                f.Audio.Master.Paused = true;
+
+                Assert.That(sawMasterPausedInContinuation, Is.True, "continuation observes committed Master.Paused==true");
+                Assert.That(f.Audio.Master.Paused, Is.False, "continuation toggling Master.Paused=false is preserved, not overwritten");
+                Assert.That(AudioListener.pause, Is.False);
+                Assert.That(f.IsPlaying(expiring), Is.False);
+
+                // 3. SetPaused(reclaimedHandle, true) 排空挂起重置时返回 false 且同步完成该句柄等待者
+                AudioHandle expiring2 = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("short2", 0.1f)));
+                UniTask end2 = f.Audio.WaitForEndAsync(expiring2);
+                f.Source(expiring2).Stop();
+                f.Audio.OnAudioConfigurationChanged(true);
+                Assert.That(f.Audio.SetPaused(expiring2, true), Is.False);
+                Assert.That(end2.Status, Is.EqualTo(UniTaskStatus.Succeeded), "reclaimed handle waiter flushed synchronously");
+
+                f.Audio.Master.StopAll();
+                f.CheckIdle();
+                f.CheckOwnership();
+
+                async UniTaskVoid RunContinuation(UniTask end)
+                {
+                    await end;
+                    sawMasterPausedInContinuation = f.Audio.Master.Paused && AudioListener.pause;
+                    f.Audio.Master.Paused = false;
+                }
+            }
+        }
+
+        [Test]
+        public void PreAdvanceForwardJumpResetBeforePauseAndUnpausePreservesExactClock()
+        {
+            using var f = ManualFixture(out var platform);
+            AudioHandle pausedLoop = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            AudioHandle oneShot = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("sfx", 2f)));
+
+            Step(f, platform, 0.5f); // Dsp = 100.5
+            Assert.That(f.Audio.SetPaused(pausedLoop, true), Is.True);
+            Step(f, platform, 0.25f); // Dsp = 100.75 (pausedLoop paused at 0.5s, oneShot has 1.25s left)
+
+            // 模拟大幅前跳（+500s）且尚未 Advance，直接调用 SetPaused(false)
+            f.Source(pausedLoop).Stop();
+            f.Source(oneShot).Stop();
+            platform.Dsp = 600.75d;
+            f.Audio.OnAudioConfigurationChanged(true);
+
+            Assert.That(f.Audio.SetPaused(pausedLoop, false), Is.True);
+            Assert.That(f.Source(pausedLoop).isPlaying, Is.True);
+            Assert.That(f.Source(pausedLoop).timeSamples, Is.EqualTo((int)(0.5 * 8000)).Within(400));
+            Assert.That(f.Agent(oneShot).EndDsp, Is.EqualTo(602.0d).Within(0.02d));
+
+            // 随后 Advance 不应二次平移
+            Step(f, platform, 0.05f);
+            Assert.That(f.IsPlaying(oneShot), Is.True);
+            Assert.That(f.Agent(oneShot).EndDsp, Is.EqualTo(602.0d).Within(0.02d));
+
+            f.Audio.Master.StopAll();
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
+
+        [Test]
+        public void StreamingLoopReloadRetriesTransientFailuresRespectsOutputGateAndReclaimsStreamingOneShot()
+        {
+            // 1. Streaming BGM：瞬态 LoadAudioData()==false 允许重试至 3 次，遵守 OutputSuspended 门控，Loaded 后按原进度续播
+            using (var f = new AudioFixture(initialize: false))
+            {
+                var platform = new ManualAudioPlatform { Gated = true, OutputRunning = true };
+                f.Platform = platform;
+                f.Reinitialize();
+                Step(f, platform, 0.02f); // 解除初始出声门控，允许后续测试正常起播一次性音效
+
+                AudioHandle bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("streamBgm", 2f)).Looping());
+                AudioHandle streamingOneShot = f.Play(AudioPlayDesc.Clip(AudioType.Sound, f.DirectClip("streamSfx", 2f)));
+                UniTask streamingOneShotEnd = f.Audio.WaitForEndAsync(streamingOneShot);
+                Step(f, platform, 0.4f);
+
+                platform.ClipLoadTypeOverride = AudioClipLoadType.Streaming;
+                platform.ClipLoadStateOverride = AudioDataLoadState.Unloaded;
+                platform.ClipLoadAudioDataResult = false; // 第 1、2 次瞬态失败
+
+                f.Source(bgm).Stop();
+                f.Source(streamingOneShot).Stop();
+                f.Audio.Diagnostics.ResetCounters();
+                f.Audio.OnAudioConfigurationChanged(true);
+                Step(f, platform, 0.05f);
+
+                Assert.That(f.IsPlaying(streamingOneShot), Is.False, "Streaming one-shot is reclaimed immediately on reset");
+                Assert.That(streamingOneShotEnd.Status, Is.EqualTo(UniTaskStatus.Succeeded));
+                Assert.That(f.IsPlaying(bgm), Is.True, "transient LoadAudioData()==false must NOT kill BGM on first attempt");
+                Assert.That(platform.ClipLoadAudioDataCalls, Is.EqualTo(1));
+
+                // 第 2 次重试仍瞬态失败，第 3 次成功进入 Loading 态
+                Step(f, platform, 0.05f);
+                Assert.That(f.IsPlaying(bgm), Is.True);
+                Assert.That(platform.ClipLoadAudioDataCalls, Is.EqualTo(2));
+
+                platform.ClipLoadAudioDataResult = true;
+                platform.OnLoadClipAudioData = _ =>
+                {
+                    platform.ClipLoadStateOverride = AudioDataLoadState.Loading;
+                    return true;
+                };
+                Step(f, platform, 0.05f);
+                Assert.That(platform.ClipLoadAudioDataCalls, Is.EqualTo(3));
+                Assert.That(f.Source(bgm).isPlaying, Is.False, "waits while Loading");
+
+                // OutputSuspended 期间即使已 Loaded 也不得提前起播
+                platform.OutputRunning = false;
+                Step(f, platform, 0.05f);
+                platform.ClipLoadStateOverride = AudioDataLoadState.Loaded;
+                Step(f, platform, 0.05f);
+                Assert.That(f.Audio.OutputSuspended, Is.True);
+                Assert.That(f.Source(bgm).isPlaying, Is.False, "OutputSuspended gates pending Streaming reload");
+
+                // 门控解除后从准确进度续播
+                platform.OutputRunning = true;
+                Step(f, platform, 0.05f);
+                Assert.That(f.Source(bgm).isPlaying, Is.True);
+                Assert.That(f.Source(bgm).timeSamples, Is.EqualTo((int)(0.7 * 8000)).Within(400));
+
+                f.Audio.Stop(bgm);
+                f.CheckIdle();
+                f.CheckOwnership();
+            }
+
+            // 2. 耗尽 3 次重试或进入 Failed 态时安全回收，不死循环锤击 LoadAudioData
+            using (var f = ManualFixture(out var platform))
+            {
+                AudioHandle doomed = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("doomed", 2f)).Looping());
+                AudioHandle failed = f.Play(AudioPlayDesc.Clip(AudioType.Ambient, f.DirectClip("failed", 2f)).Looping());
+                platform.ClipLoadStateOverride = AudioDataLoadState.Unloaded;
+                platform.ClipLoadAudioDataResult = false;
+                f.Source(doomed).Stop();
+                f.Source(failed).Stop();
+                f.Audio.OnAudioConfigurationChanged(true);
+                Step(f, platform, 0.05f); // attempt 1 for both
+
+                platform.ClipLoadStateOverride = AudioDataLoadState.Failed;
+                Step(f, platform, 0.05f); // Failed 态立即回收
+                Assert.That(f.IsPlaying(doomed), Is.False);
+                Assert.That(f.IsPlaying(failed), Is.False);
+
+                AudioHandle bounded = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bounded", 2f)).Looping());
+                platform.ClipLoadAudioDataCalls = 0;
+                platform.ClipLoadStateOverride = AudioDataLoadState.Unloaded;
+                f.Source(bounded).Stop();
+                f.Audio.OnAudioConfigurationChanged(true);
+                for (int i = 0; i < 10; i++) Step(f, platform, 0.05f);
+                Assert.That(f.IsPlaying(bounded), Is.False, "reclaimed after exhausting 3 reload attempts");
+                Assert.That(platform.ClipLoadAudioDataCalls, Is.EqualTo(3));
+
+                f.CheckIdle();
+                f.CheckOwnership();
+            }
+        }
+
+        [Test]
+        public void WatchdogExhaustedRetryCapSkipsGuardQueriesUntilDspAdvances()
+        {
+            using var f = ManualFixture(out var platform);
+            var guard = new ToggleResetGuard { Allow = true };
+            f.Audio.SetOutputResetGuard(guard);
+            AudioHandle bgm = f.Play(AudioPlayDesc.Clip(AudioType.Music, f.DirectClip("bgm", 2f)).Looping());
+            Step(f, platform, 0.02f, dspRunning: true);
+
+            for (int i = 0; i < 300; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(platform.OutputResetAttempts, Is.EqualTo(3));
+
+            guard.Queries = 0;
+            for (int i = 0; i < 50; i++) Step(f, platform, 0.1f, dspRunning: false);
+            Assert.That(guard.Queries, Is.Zero, "exhausted retry cap must short-circuit before native/guard checks");
+
+            f.Audio.SetOutputResetGuard(null);
+            f.Audio.Stop(bgm);
+            f.CheckIdle();
+            f.CheckOwnership();
+        }
     }
 }

@@ -15,15 +15,21 @@ namespace AlicizaX.Audio.Runtime
 
         internal static AudioStreamPort Create(AudioSource source, AudioClip carrier, AudioPlatform platform) => throw new PlatformNotSupportedException();
 
-        internal bool HasReadEnded(int seq) => throw new PlatformNotSupportedException();
+        internal bool HasReadEnded(IntPtr token, int seq) => throw new PlatformNotSupportedException();
 
-        internal void OnAudioReset(int outputSampleRate) => throw new PlatformNotSupportedException();
+        internal static void ReleaseDetachToken(IntPtr token)
+        {
+        }
+
+        internal void OnAudioReset(int outputSampleRate, AudioClip carrier) => throw new PlatformNotSupportedException();
+
+        internal void RebindCarrier(AudioClip carrier) => throw new PlatformNotSupportedException();
 
         private void AttachBackend(AudioRingHeader* ring) => throw new PlatformNotSupportedException();
 
         private void AttachBackend(IAudioStream reader) => throw new PlatformNotSupportedException();
 
-        private bool DetachBackend(out int seq) => throw new PlatformNotSupportedException();
+        private bool DetachBackend(out IntPtr releaseToken, out int seq) => throw new PlatformNotSupportedException();
 
         private bool HasReaderEnded(IAudioStream reader) => throw new PlatformNotSupportedException();
 

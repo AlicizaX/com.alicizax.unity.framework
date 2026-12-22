@@ -16,7 +16,6 @@ namespace AlicizaX.Audio.Runtime
         private bool _enabled = true;
         private bool _paused;
         private bool _outputStopped;
-        private double _pausedDsp;
 
         internal AudioMasterBus(AudioService service, AudioPlatform platform, bool stopOutputWhenSilent)
         {
@@ -78,26 +77,15 @@ namespace AlicizaX.Audio.Runtime
             get => _paused;
             set
             {
-                if (_paused == value)
+                if (_paused == value || _service.Disposed)
                 {
                     return;
                 }
 
+                _service.DrainPendingAudioResetIfNeeded();
                 _paused = value;
                 AudioListener.pause = value;
-                double dspNow = _platform.DspTime;
-                if (value)
-                {
-                    _pausedDsp = dspNow;
-                    return;
-                }
-
-                // AudioListener.pause 期间 dspTime 照常前进，所有声源的结束时间统一顺延
-                double pausedFor = dspNow - _pausedDsp;
-                if (pausedFor > 0d)
-                {
-                    _service.ShiftAllAgents(pausedFor);
-                }
+                _service.SetMasterPaused(value, _platform.DspTime);
             }
         }
 
@@ -120,6 +108,13 @@ namespace AlicizaX.Audio.Runtime
             {
                 ApplyListenerVolume();
             }
+        }
+
+        /// <summary>音频设备重置后重新同步全局监听器的音量与暂停状态。</summary>
+        internal void OnAudioReset()
+        {
+            AudioListener.volume = _muted ? 0f : _volume.Value;
+            AudioListener.pause = _paused;
         }
 
         /// <summary>服务释放时恢复 Unity 的全局状态。</summary>
